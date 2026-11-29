@@ -186,16 +186,7 @@ class UnifiedMessageEventRecorder(
 
     fun recordFailure(turnId: String, error: String) {
         val id = MessageStoreService.upsertMessageEvent(
-            NewMessageEvent(
-                parentEventId = parentEventId,
-                sessionId = sessionId,
-                turnId = turnId,
-                status = MessageEventStatus.FAILED,
-                eventType = MessageEventType.TASK_FAILED,
-                eventId = "failure",
-                summary = "消息任务执行失败",
-                context = JsonObject().apply { addProperty("error", error) },
-            ),
+            MessageEventSupport.taskFailure(sessionId, turnId, error, parentEventId),
         )
         broadcastEventId(id)
         broadcastSessionUsage()

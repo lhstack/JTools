@@ -321,3 +321,5 @@ html:not(.dark) .tok-deleted,html:not(.dark) .tok-invalid{color:#cf222e}
 .advanced-params-dialog .el-dialog__body{padding:16px 20px;min-height:0;overflow:auto}
 .advanced-params-dialog .el-dialog__footer{padding:12px 20px;border-top:1px solid var(--soft-border)}
 .advanced-params-dialog .el-form-item__label{color:var(--jb-text);font-size:12px}
+
+.composer-error-detail{white-space:pre-wrap;overflow-wrap:anywhere;max-height:8em;overflow-y:auto}

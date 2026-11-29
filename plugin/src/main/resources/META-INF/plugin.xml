@@ -158,8 +158,24 @@
 
     <change-notes>
         <![CDATA[
-            <h2>🚀 Version v1.1.6.0</h2>
+            <h2>🚀 Version v1.1.6.1</h2>
             <p><i>Current Release / 当前版本</i></p>
+            <ul>
+                <li>♻️ <b>Automatic Coding Context Compaction:</b> With a compaction agent and context windows configured, checks the input budget before the initial request and every tool continuation. Summarizes older history and, when needed, earlier tool exchanges in the current turn. Preserves user input, appended messages and the latest tool exchange without rerunning tools.</li>
+                <li>🕒 <b>Compaction Timeline:</b> Shows progress in the triggering turn and updates the event in place. Expand a completed event to see the trigger, summary and before/after input estimates. Failed and cancelled attempts show their own status.</li>
+                <li>💬 <b>Coding Send Errors:</b> Submission errors appear next to the composer without clearing the draft. Execution errors remain visible in the conversation, even before the first model output.</li>
+                <li>📦 <b>Version Metadata:</b> Plugin version 1.1.6.1 and SDK Helper marker 1161; IDEA 251–263 single-package compatibility is unchanged.</li>
+            </ul>
+            <p><b>Known limitation:</b> The latest tool exchange is retained in full. If it or the generated summary cannot fit in the remaining input budget, the task reports an error instead of sending an oversized request.</p>
+            <ul>
+                <li>♻️ <b>Coding 轮内自动压缩：</b>配置压缩 Agent 及主模型、压缩模型的上下文窗口后，在首发和每次工具续轮前检查预算。优先摘要旧历史，必要时再摘要本轮较早的工具交换；保留用户原文、追加消息和最新一组工具结果，不重跑工具。</li>
+                <li>🕒 <b>自动压缩时间线：</b>在触发它的对话轮次显示进行中状态并原位更新。完成后可展开查看触发原因、摘要及压缩前后的输入估算，失败或取消显示对应状态。</li>
+                <li>💬 <b>Coding 发送失败提示：</b>提交失败在输入框旁显示原因并保留草稿；任务执行失败在对应轮次直接显示，即使模型尚未输出。</li>
+                <li>📦 <b>版本元数据：</b>插件版本 1.1.6.1、SDK Helper 标识 1161，IDEA 251–263 单包兼容范围不变。</li>
+            </ul>
+            <p><b>已知限制：</b>最新一组工具结果完整保留。该组结果或生成的摘要放不进剩余输入预算时，任务会明确报错，不发送超限请求。</p>
+
+            <h2>🚀 Version v1.1.6.0</h2>
             <ul>
                 <li>🖼️ <b>Multimodal Image Encoding:</b> SVG and decodable unsupported raster formats such as BMP are converted to PNG for model input. SVG uses a bundled renderer instead of internal IntelliJ APIs or generic ImageIO reader discovery. The source file is not changed; undecodable images produce an explicit error.</li>
                 <li>📝 <b>Tool Result Layout:</b> Multiline records are separated by blank lines, while single-line lists stay compact. Web Fetch returns head and tail excerpts and the absolute path to the complete response body when the inline byte limit is exceeded. Multimodal resource tools accept absolute paths and paths relative to the current project working directory.</li>

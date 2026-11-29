@@ -8,6 +8,29 @@ import kotlin.test.assertTrue
 
 class CompactionTranscriptSupportTest {
     @Test
+    fun `rolling automatic compaction preserves and replaces file checkpoints`() {
+        val before = """old digest
+
+            <read-files>
+            a.kt  offset=1  truncated=yes  next_offset=100
+            b.kt  offset=1  truncated=no
+            </read-files>
+
+            <modified-files>
+            c.kt
+            </modified-files>""".trimIndent()
+        val checkpoint = """<read-files>
+            a.kt  offset=100  truncated=no
+            </read-files>
+
+            <modified-files>
+            b.kt
+            </modified-files>""".trimIndent()
+        val summary = CompactionTranscriptSupport.mergeAutomaticSummary("new digest", before, checkpoint)
+        assertEquals("new digest\n\n<read-files>\na.kt  offset=100  truncated=no\n</read-files>\n\n<modified-files>\nc.kt\nb.kt\n</modified-files>", summary)
+    }
+
+    @Test
     fun `transcript uses readable dialogue instead of raw json`() {
         val user = event(MessageEventType.USER_MESSAGE, JsonObject().apply { addProperty("content", "请继续改这个文件") })
         val tool = event(MessageEventType.TOOL_CALL, JsonObject().apply {

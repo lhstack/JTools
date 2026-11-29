@@ -1,7 +1,7 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { ChatDotRound, ChatLineRound, InfoFilled, Paperclip, RefreshRight, Tools, WarningFilled } from '@element-plus/icons-vue'
+import { ChatDotRound, ChatLineRound, Collection, InfoFilled, Loading, Paperclip, RefreshRight, Tools, WarningFilled } from '@element-plus/icons-vue'
 import ImagePreview from './ImagePreview.vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { useI18n } from '../../composables/useI18n.js'
@@ -442,6 +442,12 @@ function formatTokenUsage(value) {
   return `${(scaled >= 10 ? scaled.toFixed(0) : scaled.toFixed(1)).replace(/\.0$/, '')}${unit.suffix}`
 }
 
+function compactionTrigger(event) {
+  return eventContext(event).trigger === 'provider_context_limit'
+    ? '服务商拒绝了超出上下文限制的请求'
+    : '预计输入达到上下文预算的压缩阈值'
+}
+
 function turnEvents(turn) {
   return (turn?.items || []).flatMap((item) => item.kind === 'user' ? [item.event] : item.events)
 }
@@ -461,9 +467,9 @@ function turnTask(turn) {
 
 function turnStatus(turn) {
   const task = turnTask(turn)
-  if (task?.status === 'processing' || task?.status === 'pending') return 'running'
   const events = turnTimelineEvents(turn)
   if (task?.status === 'failed' || events.some((event) => event.event_type === 'task_failed')) return 'failed'
+  if (task?.status === 'processing' || task?.status === 'pending') return 'running'
   if (task?.status === 'cancelled' || events.some((event) => event.event_type === 'model_reply_cancelled')) return 'cancelled'
   return 'completed'
 }
@@ -476,7 +482,7 @@ function turnStatusSymbol(turn) {
 }
 
 function countsTowardTokenBudget(event) {
-  return event?.event_type !== 'model_retry' && event?.event_type !== 'task_failed'
+  return !['model_retry', 'task_failed', 'auto_compaction'].includes(event?.event_type)
 }
 
 function turnUsage(turn) {
@@ -818,6 +824,31 @@ function toolResult(event) {
             </div>
           </details>
 
+          <details
+              v-else-if="event.event_type === 'auto_compaction'"
+              class="compaction-event"
+              :class="`status-${event.status}`"
+              :open="isMessageEventExpanded(event.id)"
+              @toggle="setMessageEventExpanded(event.id, $event.target.open, $event)"
+          >
+            <summary>
+              <span class="timeline-icon compaction" aria-hidden="true">
+                <el-icon v-if="event.status === 'running'" class="is-loading"><Loading /></el-icon>
+                <el-icon v-else-if="event.status === 'failed'"><WarningFilled /></el-icon>
+                <el-icon v-else><Collection /></el-icon>
+              </span>
+              <span role="status">{{ event.summary }}</span>
+              <span v-if="event.status === 'completed'" class="compaction-budget">
+                预计输入 {{ formatTokenUsage(eventContext(event).estimated_tokens_before) }} → {{ formatTokenUsage(eventContext(event).estimated_tokens_after) }}
+              </span>
+            </summary>
+            <div class="compaction-detail">
+              <div class="compaction-trigger">触发原因：{{ compactionTrigger(event) }}</div>
+              <div v-if="eventContext(event).detail" class="compaction-error">{{ eventContext(event).detail }}</div>
+              <MarkdownContent v-if="event.status === 'completed'" :session-id="sessionId" :content="eventContext(event).summary" />
+            </div>
+          </details>
+
           <div v-else-if="isSystemDeliveryEvent(event)" class="system-delivery-event" :class="[`system-delivery-${systemDeliveryType(event)}`, { failed: event.status === 'failed' || systemDeliveryFailed(event) }]">
             <div class="system-delivery-marker" aria-hidden="true"><el-icon><InfoFilled /></el-icon></div>
             <div class="system-delivery-content">
@@ -838,6 +869,14 @@ function toolResult(event) {
                   </span>
                 </div>
               </div>
+            </div>
+          </div>
+
+          <div v-else-if="event.event_type === 'task_failed'" class="task-failure" role="alert">
+            <span class="timeline-icon system" aria-hidden="true"><el-icon><WarningFilled /></el-icon></span>
+            <div class="task-failure-body">
+              <strong>{{ event.summary }}</strong>
+              <div v-if="eventContext(event).error" class="task-failure-reason">{{ eventContext(event).error }}</div>
             </div>
           </div>
 
@@ -1186,6 +1225,31 @@ function toolResult(event) {
   -webkit-user-select: text;
 }
 .retry-event,
+.task-failure { display: flex; align-items: flex-start; gap: 6px; color: var(--el-color-danger); }
+.task-failure-body { min-width: 0; }
+.task-failure-reason { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow-y: auto; }
+.compaction-event summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-height: 18px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--jb-text);
+  font-size: 13px;
+  line-height: 18px;
+}
+.compaction-event summary::-webkit-details-marker { display: none; }
+.compaction-event summary::after { content: '›'; color: var(--jb-muted); }
+.compaction-event[open] summary::after { transform: rotate(90deg); }
+.timeline-icon.compaction, .compaction-event.status-running summary { color: var(--jb-accent); }
+.compaction-event.status-failed summary, .compaction-event.status-failed .timeline-icon { color: var(--el-color-danger); }
+.compaction-event.status-cancelled summary, .compaction-budget, .compaction-trigger { color: var(--jb-muted); }
+.compaction-budget, .compaction-trigger { font-size: 12px; }
+.compaction-detail { margin: 6px 0 2px; padding: 4px 10px; border-left: 2px solid var(--soft-border); }
+.compaction-trigger { margin-bottom: 5px; }
+.compaction-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .system-event { margin: 0; padding: 0; color: #d29922; }
 .retry-event summary { color: #b45309; }
 .retry-error-detail,

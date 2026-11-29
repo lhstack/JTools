@@ -1,5 +1,6 @@
 package com.lhstack.tools.llm.anthropic
 
+import com.lhstack.tools.llm.provider.RoundContextBudget
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -27,8 +28,8 @@ import com.lhstack.tools.agent.model.params.ModelRuntimeParams
 internal class AnthropicMessageRequest(
     private val model: String,
     private val maxTokens: Long,
-    private val messages: JsonArray,
-    private val system: JsonElement?,
+    private var messages: JsonArray,
+    private var system: JsonElement?,
     private val fields: JsonObject,
     private val additionalParams: JsonObject,
     private val anthropicBeta: String?,
@@ -62,9 +63,26 @@ internal class AnthropicMessageRequest(
     }
 
     /** 照抄 append_messages：把新消息转成 Anthropic message param 追加。 */
-    fun appendMessages(newMessages: List<Message>) {
+    fun appendMessages(newMessages: List<Message>) = appendMessages(newMessages, 0)
+
+    fun appendMessages(newMessages: List<Message>, exchangeSize: Int) {
+        roundBudget?.append(newMessages, exchangeSize)
         AnthropicMessages.messageParamsFromMessages(newMessages).forEach { messages.add(it) }
     }
+
+    var roundBudget: RoundContextBudget? = null
+
+    fun sendRound(send: () -> com.lhstack.tools.llm.ProviderRound): com.lhstack.tools.llm.ProviderRound =
+        roundBudget?.send(::body, { input ->
+            val (nextSystem, nextMessages) = AnthropicMessages.messagesFromRuntime(input.preamble, input.messages)
+            body().apply {
+                add("system", nextSystem)
+                add("messages", JsonArray().apply { nextMessages.forEach(::add) })
+            }
+        }, {
+            system = it.get("system")
+            messages = it.getAsJsonArray("messages")
+        }, send) ?: send()
 
     companion object {
         private val OPTIONAL_BODY_KEYS = listOf(

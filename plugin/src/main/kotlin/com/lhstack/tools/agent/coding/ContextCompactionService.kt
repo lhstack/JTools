@@ -1,6 +1,8 @@
 package com.lhstack.tools.agent.coding
 
 import com.google.gson.JsonObject
+import com.lhstack.tools.agent.model.http.ModelCancel
+import com.lhstack.tools.agent.model.params.ResolvedModelConfig
 import com.lhstack.tools.agent.model.log.ModelLogContext
 import com.lhstack.tools.agent.model.params.ModelResolver
 import com.lhstack.tools.db.service.AgentService
@@ -105,9 +107,11 @@ object ContextCompactionService {
         }
     }
 
-    private data class CompactionOutput(val response: String, val modelLogId: Long, val usage: com.google.gson.JsonElement?)
+    internal data class CompactionOutput(val response: String, val modelLogId: Long, val usage: com.google.gson.JsonElement?)
 
-    private fun executeCompactionAgent(agentId: Long, cwd: String, compactionId: Long, prompt: String): CompactionOutput {
+    internal data class CompactionModel(val config: ResolvedModelConfig, val preamble: String)
+
+    internal fun resolveCompactionModel(agentId: Long): CompactionModel {
         val agent = AgentService.agentById(agentId)
             ?: throw IllegalArgumentException("上下文压缩 Agent `$agentId` 不存在")
         require(agent.enabled) { "上下文压缩 Agent `$agentId` 已停用" }
@@ -117,26 +121,52 @@ object ContextCompactionService {
             ?: throw IllegalStateException("供应商 `$providerId` 不存在")
         val modelEntity = CatalogService.modelById(modelId)
             ?: throw IllegalStateException("模型 `$modelId` 不存在")
-        val model = ModelResolver.resolveFromStore(provider, modelEntity)
+        return CompactionModel(ModelResolver.resolveFromStore(provider, modelEntity), agent.extraPrompt.orEmpty())
+    }
+
+    private fun executeCompactionAgent(agentId: Long, cwd: String, compactionId: Long, prompt: String): CompactionOutput =
+        executeSummary(resolveCompactionModel(agentId), agentId, cwd, compactionId.toString(), prompt, false, null)
+
+    internal fun modelForAutomaticSummary(model: ResolvedModelConfig): ResolvedModelConfig {
+        fun withoutTools(params: com.google.gson.JsonElement?) = params?.takeIf { it.isJsonObject }?.asJsonObject?.deepCopy()?.apply {
+            listOf("tools", "tool_choice", "parallel_tool_calls", "previous_response_id", "conversation").forEach(::remove)
+        }
+        return model.copy(params = model.params.copy(
+            modelParams = withoutTools(model.params.modelParams),
+            additionalParams = withoutTools(model.params.additionalParams),
+        ))
+    }
+
+    internal fun executeSummary(
+        model: CompactionModel,
+        agentId: Long,
+        cwd: String,
+        sourceId: String,
+        prompt: String,
+        automatic: Boolean,
+        cancel: ModelCancel?,
+    ): CompactionOutput {
         val result = ModelRuntime.execute(
-            model = model,
+            model = if (automatic) modelForAutomaticSummary(model.config) else model.config,
             agentMaxTurns = 1,
-            preamble = agent.extraPrompt.orEmpty(),
+            preamble = model.preamble,
             promptMessage = Message.user(prompt),
             history = emptyList(),
             tools = emptyList(),
             logContext = ModelLogContext(
                 sourceType = "message",
-                sourceId = compactionId.toString(),
+                sourceId = sourceId,
                 agentId = agentId,
                 messageType = "coding_context_compaction",
                 requestSnapshot = JsonObject().apply {
                     addProperty("cwd", cwd)
-                    addProperty("compaction_id", compactionId)
+                    if (automatic) addProperty("trigger", "automatic")
+                    else addProperty("compaction_id", sourceId.toLong())
                 },
             ),
             environmentId = null,
             streamed = false,
+            cancel = cancel,
         )
         val response = result.value.get("response")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
         return CompactionOutput(response, result.modelLogId, result.value.get("usage"))

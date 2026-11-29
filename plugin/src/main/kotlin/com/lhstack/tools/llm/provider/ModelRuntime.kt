@@ -56,6 +56,7 @@ object ModelRuntime {
         appendMessageChannel: AppendMessageChannel = AppendMessageChannel.NONE,
         continuation: ModelContinuationPort = appendMessageChannel.asContinuationPort(),
         firstTokenTrace: FirstTokenTrace? = null,
+        roundCompaction: RoundCompactionPolicy? = null,
     ): Result {
         val toolDefinitions = modelLogToolDefinitions(tools)
         val additionalParams = ModelParams.additionalParams(model, environmentId)
@@ -92,6 +93,7 @@ object ModelRuntime {
             appendMessageChannel = recordedAppendMessages,
             continuation = continuation,
             firstTokenTrace = firstTokenTrace,
+            roundCompaction = roundCompaction,
         )
 
         val output = try {

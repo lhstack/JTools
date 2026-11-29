@@ -1247,7 +1247,7 @@ private data class GlobalConfigGroup(val title: String, val fields: List<GlobalC
 private val GLOBAL_CONFIG_GROUPS = listOf(
     GlobalConfigGroup("对话输入", listOf(
         GlobalConfigField("chat.polish.agent_id", "输入框润色 Agent", "对话输入框的润色入口使用的 Agent。留空表示不启用润色。", "text", ""),
-        GlobalConfigField("coding.compaction_agent_id", "上下文压缩 Agent", "编码会话手动压缩上下文时使用的 Agent。环境自己的压缩 Agent 优先，这里是全局回退。", "text", ""),
+        GlobalConfigField("coding.compaction_agent_id", "上下文压缩 Agent", "编码会话手动或自动压缩上下文时使用的 Agent。编码环境自己的压缩 Agent 优先；自动压缩要求 Coding 模型和压缩模型都配置上下文窗口。", "text", ""),
     )),
     GlobalConfigGroup("模型执行", listOf(
         GlobalConfigField("model.max_tool_call_rounds", "默认工具调用轮次", "模型请求自动执行工具调用循环时允许的默认最大轮次。默认 30。", "number", "30"),

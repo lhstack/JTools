@@ -65,6 +65,23 @@ object CompactionTranscriptSupport {
         }
     }
 
+    /** 滚动摘要沿用前次检查点；同一路径优先使用本次确定的进度。 */
+    fun mergeAutomaticSummary(summary: String, previous: String, checkpoint: String): String {
+        val cleaned = stripFileCheckpoint(summary.trim())
+        require(cleaned.isNotBlank()) { "上下文压缩 Agent 未返回有效摘要" }
+        fun section(source: String, tag: String): List<String> =
+            source.substringAfter("<$tag>", "").substringBefore("</$tag>").lineSequence()
+                .map(String::trim).filter(String::isNotEmpty).toList()
+        val modified = (section(previous, "modified-files") + section(checkpoint, "modified-files")).distinct()
+        val reads = (section(previous, "read-files") + section(checkpoint, "read-files"))
+            .associateBy { it.substringBefore("  offset=") }.filterKeys { it !in modified }
+        return buildList {
+            add(cleaned)
+            if (reads.isNotEmpty()) add("<read-files>\n${reads.values.joinToString("\n")}\n</read-files>")
+            if (modified.isNotEmpty()) add("<modified-files>\n${modified.joinToString("\n")}\n</modified-files>")
+        }.joinToString("\n\n")
+    }
+
     fun transcript(events: List<MessageEventRecord>): String =
         events.mapNotNull(::transcriptLine).joinToString("\n")
 

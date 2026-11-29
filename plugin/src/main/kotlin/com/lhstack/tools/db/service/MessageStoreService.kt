@@ -34,6 +34,7 @@ import com.lhstack.tools.db.mapper.MessageEventMapper
 import com.lhstack.tools.db.mapper.MessageProcessingTaskMapper
 import org.apache.ibatis.session.SqlSession
 import java.time.LocalDateTime
+import java.util.UUID
 
 /**
  * 对齐 awake-claw repository/message_event.rs 的编码会话子集：
@@ -70,6 +71,7 @@ object MessageStoreService {
         val sessionEntity = session.getMapper(ChatSessionMapper::class.java).selectById(sessionId)
             ?: throw IllegalArgumentException("消息会话 `$sessionId` 不存在")
         MessageSessionKind.from(sessionEntity.sessionType)
+        require(runningCompactionId(session, sessionId) == null) { "上下文正在压缩，请等待压缩结果" }
         require(attachments.isEmpty() || countAttachments(session, sessionId, attachments) == attachments.size.toLong()) {
             "消息包含无效附件"
         }
@@ -197,6 +199,27 @@ object MessageStoreService {
         throw IllegalStateException("任务不存在或不在 processing 状态")
     }
 
+    fun failMessageTask(task: PendingMessageTask, error: String): Long? = AgentDatabase.execute { session ->
+        failMessageTask(session, task, error)
+    }
+
+    /** 任务终态与原因事件一起提交；已取消或已删除的任务不重建事件。 */
+    internal fun failMessageTask(session: SqlSession, task: PendingMessageTask, error: String): Long? {
+        val changed = session.getMapper(MessageProcessingTaskMapper::class.java).update(
+            null,
+            UpdateWrapper<MessageProcessingTaskEntity>()
+                .eq("id", task.id)
+                .eq("session_id", task.sessionId)
+                .eq("turn_id", task.turnId)
+                .`in`("status", MessageTaskStatus.PENDING.value, MessageTaskStatus.PROCESSING.value)
+                .set("status", MessageTaskStatus.FAILED.value)
+                .set("error", error)
+                .set("completed_at", nowText()),
+        )
+        if (changed != 1) return null
+        return insertEvent(session, MessageEventSupport.taskFailure(task.sessionId, task.turnId, error))
+    }
+
     /**
      * 读取任务当前状态供取消命令处理竞态。
      * 取消请求到达时任务可能已经由 Worker 收尾，调用方必须区分终态而不是重复抛错。
@@ -210,6 +233,7 @@ object MessageStoreService {
 
     fun recoverMessageTasks(): Int = AgentDatabase.execute { session ->
         recoverContextCompactions(session)
+        recoverAutoCompactionEvents(session)
         val appendMapper = session.getMapper(MessageAppendItemMapper::class.java)
         val claimed = appendMapper.selectList(
             QueryWrapper<MessageAppendItemEntity>().eq("status", MessageAppendStatus.CLAIMED.value),
@@ -829,7 +853,135 @@ object MessageStoreService {
         ).map { toRecord(it, true) }.filterNot { it.eventType == MessageEventType.MODEL_REPLY && it.eventId == "final" }
     }
 
+    fun autoCompactionHistory(sessionId: Long, turnId: String): List<MessageEventRecord> = AgentDatabase.execute { session ->
+        val boundary = compactedThroughEventId(sessionConfig(session, sessionId))
+        val first = currentTurnFirstEventId(session, sessionId, turnId)
+        require(boundary < first) { "历史压缩水位与当前 Coding 轮冲突" }
+        session.getMapper(MessageEventMapper::class.java).selectList(
+            QueryWrapper<MessageEventEntity>()
+                .eq("session_id", sessionId).gt("id", boundary).lt("id", first)
+                .`in`("event_type", MessageEventType.USER_MESSAGE.value, MessageEventType.APPEND_MESSAGE.value,
+                    MessageEventType.MODEL_REPLY.value, MessageEventType.TOOL_CALL.value)
+                .apply("ifnull(parent_event_id, 0) = 0").orderByAsc("id"),
+        ).map { toRecord(it, true) }.filterNot { it.eventType == MessageEventType.MODEL_REPLY && it.eventId == "final" }
+    }
+
+    private fun currentTurnFirstEventId(session: SqlSession, sessionId: Long, turnId: String): Long =
+        session.getMapper(MessageEventMapper::class.java).selectOne(
+            QueryWrapper<MessageEventEntity>().eq("session_id", sessionId).eq("turn_id", turnId)
+                .eq("event_type", MessageEventType.USER_MESSAGE.value).orderByAsc("id").last("limit 1"),
+        )?.id ?: error("当前 Coding 轮没有用户消息")
+
+    fun startAutoCompaction(task: PendingMessageTask, before: Long, forced: Boolean): Long = AgentDatabase.execute { session ->
+        startAutoCompaction(session, task, before, forced)
+    }
+
+    internal fun startAutoCompaction(session: SqlSession, task: PendingMessageTask, before: Long, forced: Boolean): Long {
+        requireAutoCompactionTask(session, task)
+        return insertEvent(session, NewMessageEvent(
+            sessionId = task.sessionId,
+            turnId = task.turnId,
+            status = MessageEventStatus.RUNNING,
+            eventType = MessageEventType.AUTO_COMPACTION,
+            eventId = UUID.randomUUID().toString(),
+            summary = "正在自动压缩上下文",
+            context = JsonObject().apply {
+                addProperty("trigger", if (forced) "provider_context_limit" else "context_budget")
+                addProperty("estimated_tokens_before", before)
+            },
+        ))
+    }
+
+    fun endAutoCompaction(
+        task: PendingMessageTask, eventId: Long, status: MessageEventStatus, title: String, detail: String?,
+    ): Boolean = AgentDatabase.execute { session -> endAutoCompaction(session, task, eventId, status, title, detail) }
+
+    internal fun endAutoCompaction(
+        session: SqlSession, task: PendingMessageTask, eventId: Long, status: MessageEventStatus, title: String, detail: String?,
+    ): Boolean {
+        val event = runningAutoCompactionEvent(session, task, eventId) ?: return false
+        val context = parseObject(event.context).apply { detail?.let { addProperty("detail", it) } }
+        finishAutoCompactionEvent(session, event, status, title, context)
+        return true
+    }
+
+    private fun runningAutoCompactionEvent(session: SqlSession, task: PendingMessageTask, eventId: Long): MessageEventEntity? =
+        session.getMapper(MessageEventMapper::class.java).selectById(eventId)?.takeIf {
+            it.sessionId == task.sessionId && it.turnId == task.turnId &&
+                it.eventType == MessageEventType.AUTO_COMPACTION.value && it.status == MessageEventStatus.RUNNING.value
+        }
+
+    private fun finishAutoCompactionEvent(
+        session: SqlSession, event: MessageEventEntity, status: MessageEventStatus, title: String, context: JsonObject,
+    ) {
+        event.status = status.value
+        event.summary = title
+        event.context = context.toString()
+        event.revision += 1
+        session.getMapper(MessageEventMapper::class.java).updateById(event)
+        touchSession(session, event.sessionId)
+    }
+
+    private fun requireAutoCompactionTask(session: SqlSession, task: PendingMessageTask) {
+        val active = session.getMapper(MessageProcessingTaskMapper::class.java).selectById(task.id)
+        check(active?.sessionId == task.sessionId && active.turnId == task.turnId && active.status == MessageTaskStatus.PROCESSING.value) {
+            "Coding 任务已结束，无法自动压缩"
+        }
+    }
+
+    /** 校验任务归属和水位、通知、摘要落库在同一短事务；不会跨过正在执行的轮。 */
+    fun publishAutoCompaction(
+        task: PendingMessageTask,
+        agentId: Long,
+        eventId: Long,
+        expectedBoundary: Long,
+        through: Long?,
+        historySummary: String?,
+        taskSummary: String?,
+        after: Long,
+        modelLogId: Long?,
+        usage: JsonElement?,
+        checkCancelled: () -> Unit,
+    ): Long = AgentDatabase.execute { session ->
+        publishAutoCompaction(session, task, agentId, eventId, expectedBoundary, through, historySummary, taskSummary,
+            after, modelLogId, usage, checkCancelled)
+    }
+
+    internal fun publishAutoCompaction(
+        session: SqlSession,
+        task: PendingMessageTask,
+        agentId: Long,
+        eventId: Long,
+        expectedBoundary: Long,
+        through: Long?,
+        historySummary: String?,
+        taskSummary: String?,
+        after: Long,
+        modelLogId: Long?,
+        usage: JsonElement?,
+        checkCancelled: () -> Unit,
+    ): Long {
+        checkCancelled()
+        require((through == null) == historySummary.isNullOrBlank()) { "历史摘要必须与压缩水位一起提交" }
+        requireAutoCompactionTask(session, task)
+        val event = checkNotNull(runningAutoCompactionEvent(session, task, eventId)) { "自动压缩事件已结束或删除" }
+        val boundary = compactedThroughEventId(sessionConfig(session, task.sessionId))
+        check(boundary == expectedBoundary && (through == null ||
+            through > boundary && through < currentTurnFirstEventId(session, task.sessionId, task.turnId))) {
+            "Coding 历史已变化，无法提交自动压缩结果"
+        }
+        val before = parseObject(event.context).get("estimated_tokens_before").asLong
+        val compactionId = createContextCompaction(session, task.sessionId, agentId, before)
+        return completeContextCompaction(session, compactionId, task.sessionId, through, historySummary, after, modelLogId, usage,
+            taskSummary, autoEvent = event).also { checkCancelled() }
+    }
+
     fun createContextCompaction(sessionId: Long, agentId: Long, estimatedTokensBefore: Long): Long = AgentDatabase.execute { session ->
+        require(!hasActiveMessageTasks(session, sessionId)) { "会话正在处理消息，无法压缩" }
+        createContextCompaction(session, sessionId, agentId, estimatedTokensBefore)
+    }
+
+    private fun createContextCompaction(session: SqlSession, sessionId: Long, agentId: Long, estimatedTokensBefore: Long): Long {
         val mapper = session.getMapper(ContextCompactionMapper::class.java)
         val running = mapper.selectList(
             QueryWrapper<ContextCompactionEntity>()
@@ -845,7 +997,7 @@ object MessageStoreService {
             this.estimatedTokensBefore = estimatedTokensBefore.coerceAtLeast(0)
         }
         mapper.insert(entity)
-        entity.id ?: throw IllegalStateException("context_compactions 写入后未获得 id")
+        return entity.id ?: throw IllegalStateException("context_compactions 写入后未获得 id")
     }
 
     fun completeContextCompaction(
@@ -857,58 +1009,86 @@ object MessageStoreService {
         modelLogId: Long?,
         usage: JsonElement?,
     ): Long = AgentDatabase.execute { session ->
+        completeContextCompaction(session, compactionId, sessionId, compactedThroughEventId, summary,
+            estimatedTokensAfter, modelLogId, usage)
+    }
+
+    private fun completeContextCompaction(
+        session: SqlSession,
+        compactionId: Long,
+        sessionId: Long,
+        compactedThroughEventId: Long?,
+        summary: String?,
+        estimatedTokensAfter: Long,
+        modelLogId: Long?,
+        usage: JsonElement?,
+        taskSummary: String? = null,
+        autoEvent: MessageEventEntity? = null,
+    ): Long {
+        val noticeSummary = listOfNotNull(summary, taskSummary).joinToString("\n\n")
+        require(noticeSummary.isNotBlank()) { "上下文压缩摘要不能为空" }
         val mapper = session.getMapper(ContextCompactionMapper::class.java)
         val entity = mapper.selectById(compactionId) ?: throw IllegalStateException("压缩记录 `$compactionId` 不存在")
         require(entity.status == "running") { "压缩记录 `$compactionId` 不在 running 状态" }
         entity.status = "completed"
-        entity.summary = summary
+        entity.summary = noticeSummary
         entity.estimatedTokensAfter = estimatedTokensAfter.coerceAtLeast(0)
         entity.modelLogId = modelLogId
         entity.completedAt = nowText()
         mapper.updateById(entity)
-        val notice = JsonObject().apply {
-            addProperty("summary", summary)
-            addProperty("content", summary)
-            addProperty("compacted_through_event_id", compactedThroughEventId)
-            add("extra", JsonObject().apply {
-                addProperty("type", "compaction_notice")
-                addProperty("delivery_receiver", "user")
-            })
+        val notice = (autoEvent?.let { parseObject(it.context) } ?: JsonObject()).apply {
+            addProperty("summary", noticeSummary)
+            addProperty("content", noticeSummary)
+            compactedThroughEventId?.let { addProperty("compacted_through_event_id", it) }
+            if (autoEvent != null) {
+                addProperty("compaction_id", compactionId)
+                addProperty("estimated_tokens_after", estimatedTokensAfter)
+            } else {
+                add("extra", JsonObject().apply {
+                    addProperty("type", "compaction_notice")
+                    addProperty("delivery_receiver", "user")
+                })
+            }
             usage?.takeUnless { it.isJsonNull }?.let { add("usage", it) }
         }
-        val noticeId = insertEvent(
-            session,
-            NewMessageEvent(
+        val noticeId = if (autoEvent != null) {
+            finishAutoCompactionEvent(session, autoEvent, MessageEventStatus.COMPLETED, "自动压缩上下文完成", notice)
+            checkNotNull(autoEvent.id)
+        } else {
+            insertEvent(session, NewMessageEvent(
                 sessionId = sessionId,
                 turnId = "compaction-$compactionId",
                 status = MessageEventStatus.COMPLETED,
                 eventType = MessageEventType.COMPACTION_NOTICE,
                 eventId = compactionId.toString(),
-                summary = MessageEventSupport.latestSummary(summary),
+                summary = MessageEventSupport.latestSummary(noticeSummary),
                 context = notice,
-            ),
-        )
-        val sessionMapper = session.getMapper(ChatSessionMapper::class.java)
-        val chat = sessionMapper.selectById(sessionId) ?: throw IllegalStateException("会话 `$sessionId` 不存在")
-        val config = parseObject(chat.config)
-        config.addProperty("coding_compacted_through_event_id", compactedThroughEventId)
-        config.addProperty("coding_compaction_summary", summary)
-        chat.config = config.toString()
-        sessionMapper.updateById(chat)
-        noticeId
+            ))
+        }
+        if (compactedThroughEventId != null) {
+            val sessionMapper = session.getMapper(ChatSessionMapper::class.java)
+            val chat = sessionMapper.selectById(sessionId) ?: throw IllegalStateException("会话 `$sessionId` 不存在")
+            val config = parseObject(chat.config)
+            config.addProperty("coding_compacted_through_event_id", compactedThroughEventId)
+            config.addProperty("coding_compaction_summary", summary)
+            chat.config = config.toString()
+            sessionMapper.updateById(chat)
+        }
+        return noticeId
     }
 
     fun failContextCompaction(compactionId: Long, error: String): Long = AgentDatabase.execute { session ->
         failContextCompaction(session, compactionId, error)
     }
 
-    fun hasActiveMessageTasks(sessionId: Long): Boolean = AgentDatabase.execute { session ->
+    fun hasActiveMessageTasks(sessionId: Long): Boolean = AgentDatabase.execute { session -> hasActiveMessageTasks(session, sessionId) }
+
+    private fun hasActiveMessageTasks(session: SqlSession, sessionId: Long): Boolean =
         session.getMapper(MessageProcessingTaskMapper::class.java).selectCount(
             QueryWrapper<MessageProcessingTaskEntity>()
                 .eq("session_id", sessionId)
                 .`in`("status", MessageTaskStatus.PENDING.value, MessageTaskStatus.PROCESSING.value),
         ) > 0
-    }
 
     fun runningContextCompactionId(sessionId: Long): Long? = AgentDatabase.execute { session ->
         runningCompactionId(session, sessionId)
@@ -1285,6 +1465,16 @@ object MessageStoreService {
             metadata = parseObject(entity.metadata),
             createdAt = entity.createdAt,
         )
+
+    internal fun recoverAutoCompactionEvents(session: SqlSession) {
+        session.getMapper(MessageEventMapper::class.java).selectList(
+            QueryWrapper<MessageEventEntity>().eq("event_type", MessageEventType.AUTO_COMPACTION.value)
+                .eq("status", MessageEventStatus.RUNNING.value),
+        ).forEach { event ->
+            val context = parseObject(event.context).apply { addProperty("detail", "服务重启时自动压缩未完成") }
+            finishAutoCompactionEvent(session, event, MessageEventStatus.FAILED, "自动压缩失败", context)
+        }
+    }
 
     private fun recoverContextCompactions(session: SqlSession) {
         val mapper = session.getMapper(ContextCompactionMapper::class.java)

@@ -35,6 +35,7 @@ enum class MessageEventType(val value: String) {
     TASK_FAILED("task_failed"),
     APPEND_MESSAGE("append_message"),
     COMPACTION_NOTICE("compaction_notice"),
+    AUTO_COMPACTION("auto_compaction"),
     SUBAGENT("subagent");
 
     companion object {
@@ -130,6 +131,17 @@ object MessageEventSupport {
     const val DEFAULT_HISTORY_TOKEN_RATIO = 2.0
     const val RESUMED_PROMPT = "继续当前未完成的回复。未完成的工具调用已因服务重启失败，请根据现有上下文继续处理。"
     const val RESTART_TOOL_REASON = "服务重启时工具调用未完成"
+
+    fun taskFailure(sessionId: Long, turnId: String, error: String, parentEventId: Long? = null) = NewMessageEvent(
+        parentEventId = parentEventId,
+        sessionId = sessionId,
+        turnId = turnId,
+        status = MessageEventStatus.FAILED,
+        eventType = MessageEventType.TASK_FAILED,
+        eventId = "failure",
+        summary = "消息任务执行失败",
+        context = JsonObject().apply { addProperty("error", error) },
+    )
 
     fun summary(value: String): String = value.take(160)
 

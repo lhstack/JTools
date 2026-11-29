@@ -1,5 +1,6 @@
 package com.lhstack.tools.llm.openai
 
+import com.lhstack.tools.llm.provider.RoundContextBudget
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
@@ -29,13 +30,23 @@ internal class OpenAiChatRequest(
     val maxToolRounds: Int,
     var initialContinuationBatchId: String? = null,
 ) {
+    var roundBudget: RoundContextBudget? = null
+
     /** 照抄 append_messages：把新消息追加进 body.messages。 */
-    fun appendMessages(messages: List<Message>) {
+    fun appendMessages(messages: List<Message>) = appendMessages(messages, 0)
+
+    fun appendMessages(messages: List<Message>, exchangeSize: Int) {
+        roundBudget?.append(messages, exchangeSize)
         val arr = body.getAsJsonArray("messages")
         for (message in messages) {
             OpenAiMessages.chatMessage(message).forEach { arr.add(it) }
         }
     }
+
+    fun sendRound(send: () -> com.lhstack.tools.llm.ProviderRound): com.lhstack.tools.llm.ProviderRound =
+        roundBudget?.send({ body }, { input ->
+            body.shallowCopy().apply { add("messages", OpenAiMessages.chatMessages(input.preamble, input.messages)) }
+        }, { body.add("messages", it.get("messages")) }, send) ?: send()
 
     companion object {
         /** 照抄 ChatRequest::from_runtime。 */
@@ -99,14 +110,33 @@ internal class OpenAiResponsesRequest(
     val stream: Boolean
         get() = body.get("stream")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
 
+    var roundBudget: RoundContextBudget? = null
+
     /** 照抄 append_messages：把新消息追加进 body.input 数组。 */
-    fun appendMessages(messages: List<Message>) {
+    fun appendMessages(messages: List<Message>) = appendMessages(messages, 0)
+
+    fun appendMessages(messages: List<Message>, exchangeSize: Int) {
+        roundBudget?.append(messages, exchangeSize)
         val input = body.get("input")
         if (input == null || !input.isJsonArray) {
             throw IllegalStateException("OpenAI responses request input must be an array during tool loop")
         }
         OpenAiMessages.responseInput(messages).forEach { input.asJsonArray.add(it) }
     }
+
+    fun sendRound(send: () -> com.lhstack.tools.llm.ProviderRound): com.lhstack.tools.llm.ProviderRound =
+        roundBudget?.send({ body }, { input ->
+            check(!body.has("previous_response_id") && !body.has("conversation")) {
+                "服务端维护会话的 Responses 请求不支持本地上下文重建"
+            }
+            body.shallowCopy().apply {
+                addProperty("instructions", input.preamble)
+                add("input", JsonArray().apply { OpenAiMessages.responseInput(input.messages).forEach(::add) })
+            }
+        }, {
+            body.add("instructions", it.get("instructions"))
+            body.add("input", it.get("input"))
+        }, send) ?: send()
 
     companion object {
         fun fromRuntime(
@@ -240,3 +270,5 @@ private fun takeInt(params: JsonObject, key: String): Int? {
 
 private val CHAT_CONTROLLED_KEYS = listOf("messages", "model", "stream")
 private val RESPONSES_CONTROLLED_KEYS = listOf("input", "model", "stream")
+
+private fun JsonObject.shallowCopy() = JsonObject().also { copy -> entrySet().forEach { (key, value) -> copy.add(key, value) } }

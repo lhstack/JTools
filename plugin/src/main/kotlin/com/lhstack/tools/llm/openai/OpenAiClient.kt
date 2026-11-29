@@ -22,6 +22,7 @@ import com.lhstack.tools.llm.provider.AppendMessageChannel
 import com.lhstack.tools.llm.provider.ClaimedContinuationBatch
 import com.lhstack.tools.llm.provider.ModelContinuationPort
 import com.lhstack.tools.llm.provider.asContinuationPort
+import com.lhstack.tools.llm.provider.ContextLimitExceeded
 import com.lhstack.tools.llm.provider.StreamPartialFailure
 import com.lhstack.tools.llm.provider.StreamRetryCarry
 import com.lhstack.tools.llm.provider.waitBeforeModelRetry
@@ -78,7 +79,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         val awaitingDelivery = request.initialContinuationBatchId?.let { mutableListOf(it) } ?: mutableListOf()
         while (true) {
             throwIfCancelled(cancel)
-            val round = chatOnce(request, cancel)
+            val round = request.sendRound { chatOnce(request, cancel) }
             emitRoundText(round)
             confirmContinuationDelivery(continuation, awaitingDelivery)
             val continued = continueChatToolLoop(request, total, round, rounds, toolRuntime, cancel, continuation, awaitingDelivery)
@@ -103,7 +104,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         val awaitingDelivery = request.initialContinuationBatchId?.let { mutableListOf(it) } ?: mutableListOf()
         while (true) {
             throwIfCancelled(cancel)
-            val round = chatStream(request, chatUrl(), cancel)
+            val round = request.sendRound { chatStream(request, chatUrl(), cancel) }
             confirmContinuationDelivery(continuation, awaitingDelivery)
             val continued = continueChatToolLoop(request, total, round, rounds, toolRuntime, cancel, continuation, awaitingDelivery)
             if (!continued.continueLoop && !cancel.isCancelledOrFalse() && continueWithPendingAppend(request::appendMessages, total, continuation, awaitingDelivery)) {
@@ -129,18 +130,21 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         val awaitingDelivery = request.initialContinuationBatchId?.let { mutableListOf(it) } ?: mutableListOf()
         while (true) {
             throwIfCancelled(cancel)
-            val round = if (request.stream) {
-                responsesStream(request, responsesUrl(), cancel)
-            } else {
-                postJsonWithRetries(
-                    "/responses",
-                    request.body,
-                    request.maxRetries,
-                    request.retryIntervalMs,
-                    "OpenAI Responses API",
-                    cancel,
-                    OpenAiParser::parseResponse,
-                )
+            val round = request.sendRound {
+                if (request.stream) {
+                    responsesStream(request, responsesUrl(), cancel)
+                } else {
+                    postJsonWithRetries(
+                        "/responses",
+                        request.body,
+                        request.maxRetries,
+                        request.retryIntervalMs,
+                        "OpenAI Responses API",
+                        cancel,
+                        OpenAiParser::parseResponse,
+                        request.roundBudget != null,
+                    )
+                }
             }
             if (!request.stream) emitRoundText(round)
             confirmContinuationDelivery(continuation, awaitingDelivery)
@@ -183,6 +187,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
             "OpenAI Chat Completions API",
             cancel,
             OpenAiParser::parseChatResponse,
+            request.roundBudget != null,
         )
     }
 
@@ -195,17 +200,23 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         apiName: String,
         cancel: ModelCancel?,
         parseResponse: (JsonElement) -> ProviderRound,
+        detectOverflow: Boolean,
     ): ProviderRound {
         val url = ModelHttpSupport.joinUrl(baseUrl, path)
         var retryAttempt = 0
         val failures = mutableListOf<String>()
         while (true) {
             try {
-                return parseResponse(postJsonOnce(url, body, cancel))
+                val value = postJsonOnce(url, body, cancel, detectOverflow)
+                if (detectOverflow && value.isJsonObject && (value.asJsonObject.has("error") || value.asJsonObject.get("status")?.asString == "failed")) {
+                    ContextLimitExceeded.fromEvent(value)?.let { throw it }
+                }
+                return parseResponse(value)
             } catch (e: ModelRequestCancelledException) {
                 throw e
             } catch (e: Throwable) {
                 throwIfCancelled(cancel)
+                if (e is ContextLimitExceeded) throw e
                 retryAttempt += 1
                 failures.add("第 $retryAttempt 次重试判定，异常: ${e.message ?: e.toString()}")
                 if (retryAttempt <= maxRetries) {
@@ -219,13 +230,14 @@ class OpenAiClient(private val params: OpenAiClientParams) {
     }
 
     /** 照抄 post_json_once：序列化去 null、trace 记录、非成功状态带响应体报错。 */
-    private fun postJsonOnce(url: String, body: JsonObject, cancel: ModelCancel?): JsonElement {
+    private fun postJsonOnce(url: String, body: JsonObject, cancel: ModelCancel?, detectOverflow: Boolean): JsonElement {
         val serialized = ModelHttpSupport.serializedRequestBody(body)
         httpTrace?.request(url, serialized)
         val text = try {
             executor.sendJson(url, authHeaders(), serialized.toString(), cancel)
         } catch (e: ModelHttpStatusException) {
             httpTrace?.error(url, e.status.toString(), "model API returned non-success status", com.google.gson.JsonPrimitive(e.bodyText))
+            if (detectOverflow) ContextLimitExceeded.fromHttp(e)?.let { throw it }
             val toolError = OpenAiToolSchemaSupport.rejectedTool(e.bodyText, serialized.asJsonObject.getAsJsonArray("tools"))
             throw IllegalStateException(listOfNotNull(toolError, "model API returned ${e.status}: ${e.bodyText}").joinToString("\n"))
         } catch (e: ModelRequestCancelledException) {
@@ -264,13 +276,15 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         cancel: ModelCancel?,
     ): ProviderRound {
         var retryAttempt = 0
+        var emittedPartial = false
         val failures = mutableListOf<String>()
         while (true) {
             try {
-                return chatStreamOnce(url, request.body, cancel)
+                return chatStreamOnce(url, request.body, cancel, request.roundBudget != null)
             } catch (e: ModelRequestCancelledException) {
                 throw e
             } catch (e: StreamPartialFailure) {
+                emittedPartial = true
                 throwIfCancelled(cancel)
                 retryAttempt += 1
                 failures.add("第 $retryAttempt 次重试判定，异常: ${e.original.message ?: e.original.toString()}")
@@ -283,6 +297,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
                 throw IllegalStateException("调用 OpenAI Chat Completions stream API 失败:\n${failures.joinToString("\n")}")
             } catch (e: Throwable) {
                 throwIfCancelled(cancel)
+                if (e is ContextLimitExceeded) throw if (emittedPartial) e.withoutReplay() else e
                 retryAttempt += 1
                 failures.add("第 $retryAttempt 次重试判定，异常: ${e.message ?: e.toString()}")
                 if (retryAttempt <= request.maxRetries) {
@@ -295,13 +310,13 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         }
     }
 
-    private fun chatStreamOnce(url: String, body: JsonObject, cancel: ModelCancel?): ProviderRound {
+    private fun chatStreamOnce(url: String, body: JsonObject, cancel: ModelCancel?, detectOverflow: Boolean): ProviderRound {
         val responseText = StringBuilder()
         val reasoning = mutableListOf<String>()
         var usage = Usage()
         val calls = sortedMapOf<Int, StreamToolCall>()
         try {
-        val parser = openStream(url, body, cancel)
+        val parser = openStream(url, body, cancel, detectOverflow)
         parser.use {
             while (true) {
                 throwIfCancelled(cancel)
@@ -312,6 +327,15 @@ class OpenAiClient(private val params: OpenAiClientParams) {
                 } catch (e: Throwable) {
                     httpTrace?.error(url, null, e.message ?: e.toString(), null)
                     throw e
+                }
+                if (detectOverflow && value.isJsonObject) {
+                    val eventObject = value.asJsonObject
+                    if (eventObject.has("error") || stringField(eventObject, "type") in setOf("error", "response.failed", "response.incomplete")) {
+                        ContextLimitExceeded.fromEvent(value)?.let {
+                            httpTrace?.error(url, null, it.message.orEmpty(), value)
+                            throw it
+                        }
+                    }
                 }
                 streamErrorMessage(value)?.let { message ->
                     httpTrace?.error(url, null, message, null)
@@ -339,6 +363,8 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         return round
         } catch (e: ModelRequestCancelledException) {
             throw e
+        } catch (e: ContextLimitExceeded) {
+            throw if (responseText.isNotEmpty() || reasoning.isNotEmpty() || calls.isNotEmpty()) e.withoutReplay() else e
         } catch (e: com.lhstack.tools.llm.ToolCallParseException) {
             // 完整响应中的非法工具调用不能降级成部分成功或携带到重试上下文。
             throw e
@@ -393,13 +419,15 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         cancel: ModelCancel?,
     ): ProviderRound {
         var retryAttempt = 0
+        var emittedPartial = false
         val failures = mutableListOf<String>()
         while (true) {
             try {
-                return responsesStreamOnce(url, request.body, cancel)
+                return responsesStreamOnce(url, request.body, cancel, request.roundBudget != null)
             } catch (e: ModelRequestCancelledException) {
                 throw e
             } catch (e: StreamPartialFailure) {
+                emittedPartial = true
                 throwIfCancelled(cancel)
                 retryAttempt += 1
                 failures.add("第 $retryAttempt 次重试判定，异常: ${e.original.message ?: e.original.toString()}")
@@ -412,6 +440,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
                 throw IllegalStateException("调用 OpenAI Responses stream API 失败:\n${failures.joinToString("\n")}")
             } catch (e: Throwable) {
                 throwIfCancelled(cancel)
+                if (e is ContextLimitExceeded) throw if (emittedPartial) e.withoutReplay() else e
                 retryAttempt += 1
                 failures.add("第 $retryAttempt 次重试判定，异常: ${e.message ?: e.toString()}")
                 if (retryAttempt <= request.maxRetries) {
@@ -424,13 +453,13 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         }
     }
 
-    private fun responsesStreamOnce(url: String, body: JsonObject, cancel: ModelCancel?): ProviderRound {
+    private fun responsesStreamOnce(url: String, body: JsonObject, cancel: ModelCancel?, detectOverflow: Boolean): ProviderRound {
         val text = StringBuilder()
         val reasoning = mutableListOf<String>()
         var rawFinal: JsonElement = com.google.gson.JsonNull.INSTANCE
         val outputItems = sortedMapOf<Long, JsonElement>()
         try {
-        val parser = openStream(url, body, cancel)
+        val parser = openStream(url, body, cancel, detectOverflow)
         parser.use {
             while (true) {
                 throwIfCancelled(cancel)
@@ -440,6 +469,15 @@ class OpenAiClient(private val params: OpenAiClientParams) {
                 } catch (e: Throwable) {
                     httpTrace?.error(url, null, e.message ?: e.toString(), null)
                     throw e
+                }
+                if (detectOverflow && value.isJsonObject) {
+                    val eventObject = value.asJsonObject
+                    if (eventObject.has("error") || stringField(eventObject, "type") in setOf("error", "response.failed", "response.incomplete")) {
+                        ContextLimitExceeded.fromEvent(value)?.let {
+                            httpTrace?.error(url, null, it.message.orEmpty(), value)
+                            throw it
+                        }
+                    }
                 }
                 streamErrorMessage(value)?.let { message ->
                     httpTrace?.error(url, null, message, null)
@@ -487,6 +525,8 @@ class OpenAiClient(private val params: OpenAiClientParams) {
         return round
         } catch (e: ModelRequestCancelledException) {
             throw e
+        } catch (e: ContextLimitExceeded) {
+            throw if (text.isNotEmpty() || reasoning.isNotEmpty() || outputItems.isNotEmpty()) e.withoutReplay() else e
         } catch (e: com.lhstack.tools.llm.ToolCallParseException) {
             throw e
         } catch (e: Throwable) {
@@ -550,13 +590,14 @@ class OpenAiClient(private val params: OpenAiClientParams) {
 
     // -------- stream open + trace --------
 
-    private fun openStream(url: String, body: JsonObject, cancel: ModelCancel?): SseParser {
+    private fun openStream(url: String, body: JsonObject, cancel: ModelCancel?, detectOverflow: Boolean): SseParser {
         val serialized = ModelHttpSupport.serializedRequestBody(body)
         httpTrace?.request(url, serialized)
         return try {
             executor.sendJsonStream(url, authHeaders(), serialized.toString(), cancel, params.firstTokenTrace)
         } catch (e: ModelHttpStatusException) {
             httpTrace?.error(url, e.status.toString(), "model API returned non-success status", com.google.gson.JsonPrimitive(e.bodyText))
+            if (detectOverflow) ContextLimitExceeded.fromHttp(e)?.let { throw it }
             val toolError = OpenAiToolSchemaSupport.rejectedTool(e.bodyText, serialized.asJsonObject.getAsJsonArray("tools"))
             throw IllegalStateException(listOfNotNull(toolError, "model API returned ${e.status}: ${e.bodyText}").joinToString("\n"))
         } catch (e: ModelRequestCancelledException) {
@@ -619,7 +660,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
             claimed?.let { add(it.message) }
         }
         claimed?.let { emitClaimedEvents(it) }
-        request.appendMessages(appended)
+        request.appendMessages(appended, 1 + toolBatch.currentMessages.size)
         total.providerMessages.addAll(toolBatch.currentMessages)
         total.historyMessages.addAll(toolBatch.historyMessages)
         if (claimed != null) {
@@ -658,7 +699,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
             claimed?.let { add(it.message) }
         }
         claimed?.let { emitClaimedEvents(it) }
-        request.appendMessages(appended)
+        request.appendMessages(appended, 1 + toolBatch.currentMessages.size)
         total.providerMessages.addAll(toolBatch.currentMessages)
         total.historyMessages.addAll(toolBatch.historyMessages)
         if (claimed != null) {

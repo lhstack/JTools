@@ -196,6 +196,8 @@ const nextHistoryBeforeId = ref(null)
 const HISTORY_PAGE_SIZE = 80
 let programmaticConversationScroll = false
 const sending = ref(false)
+const sendError = ref(null)
+const visibleSendError = computed(() => sendError.value?.sessionId === s.currentSessionId ? sendError.value : null)
 const composerExpanded = ref(false)
 const dragging = ref(false)
 const sessionDialogVisible = ref(false)
@@ -790,50 +792,44 @@ async function send() {
     ElMessage.warning('请先创建编码环境和会话')
     return
   }
-  sending.value = true
-  let latestContext
-  try {
-    latestContext = await api('context.get')
-    Object.assign(s, { context: latestContext })
-  } catch (error) {
-    ElMessage.error(error?.message || String(error) || '读取上下文失败')
-    sending.value = false
-    return
-  }
-  if (Number(latestContext?.percent) >= 100) {
-    try {
-      const action = await ElMessageBox.confirm(
-        '当前上下文已达到或超过 100%，请选择继续发送或先压缩上下文。',
-        '上下文已满',
-        {
-          confirmButtonText: '发送',
-          cancelButtonText: '压缩',
-          distinguishCancelAndClose: true,
-          type: 'warning',
-        },
-      )
-      if (action !== 'confirm') {
-        sending.value = false
-        return
-      }
-    } catch (error) {
-      if (error === 'cancel') {
-        await compactContext()
-        sending.value = false
-        return
-      }
-      sending.value = false
-      return
-    }
-  }
   const sessionId = s.currentSessionId
-  const attachmentItems = drafts.value.map((item) => ({ ...item }))
+  sendError.value = null
   sending.value = true
-  autoFollowConversation.value = true
-  scrollMessagesToBottom()
+  let failureTitle = '发送失败：无法读取上下文'
   try {
+    const latestContext = await api('context.get')
+    if (s.currentSessionId !== sessionId) return
+    Object.assign(s, { context: latestContext })
+    if (Number(latestContext?.percent) >= 100) {
+      try {
+        const action = await ElMessageBox.confirm(
+          '当前上下文已达到或超过 100%，请选择继续发送或先压缩上下文。',
+          '上下文已满',
+          {
+            confirmButtonText: '发送',
+            cancelButtonText: '压缩',
+            distinguishCancelAndClose: true,
+            type: 'warning',
+          },
+        )
+        if (action !== 'confirm') return
+      } catch (error) {
+        if (error === 'cancel' && s.currentSessionId === sessionId) await compactContext()
+        if (error === 'cancel' || error === 'close') return
+        throw error
+      }
+    }
+    if (s.currentSessionId !== sessionId) return
+    const attachmentItems = drafts.value.map((item) => ({ ...item }))
+    autoFollowConversation.value = true
+    scrollMessagesToBottom()
+    failureTitle = '发送失败'
     const result = await api('message.send', { text })
-    prompt.value = ''
+    if (s.currentSessionId !== sessionId) return
+    if (prompt.value === text) prompt.value = ''
+    failureTitle = '消息已发送，任务状态刷新失败'
+    // 失败事件可能早于发送回执到达，不把已失败的任务重新加入队列。
+    if (s.events.some((event) => event.event_type === 'task_failed' && event.turn_id === result?.turn_id)) return
     const consumed = consumeMessageTask({
       ...result,
       type: 'message_task',
@@ -846,7 +842,7 @@ async function send() {
     })
     if (!consumed) await loadMessageTasks(sessionId)
   } catch (error) {
-    ElMessage.error(error?.message || String(error) || '发送失败')
+    sendError.value = { sessionId, title: failureTitle, detail: error?.message || String(error) }
   } finally {
     sending.value = false
   }
@@ -1147,6 +1143,9 @@ function drop(event) {
     </section>
 
     <footer class="composer">
+      <el-alert v-if="visibleSendError" :title="visibleSendError.title" type="error" show-icon :key="visibleSendError.title" @close="sendError = null">
+        <div class="composer-error-detail">{{ visibleSendError.detail }}</div>
+      </el-alert>
                   <div v-if="drafts.length || fileContextChip" class="draft-strip">
         <el-tooltip
           v-if="fileContextChip"

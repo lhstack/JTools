@@ -67,7 +67,7 @@ internal object AgentBrowserManagement {
             ConfigField(
                 "coding.compaction_agent_id",
                 "上下文压缩 Agent",
-                "编码会话手动压缩上下文时使用的 Agent。环境自己的压缩 Agent 优先，这里是全局回退。",
+                "编码会话手动或自动压缩上下文时使用的 Agent。编码环境自己的压缩 Agent 优先；自动压缩要求 Coding 模型和压缩模型都配置上下文窗口。",
                 "select",
                 "",
                 ::polishAgentOptions,

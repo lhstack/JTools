@@ -6,7 +6,6 @@ import com.lhstack.tools.agent.model.http.ModelCancel
 import com.lhstack.tools.agent.model.http.ModelRequestCancelledException
 import com.lhstack.tools.agent.model.log.ModelLogContext
 import com.lhstack.tools.agent.model.log.FirstTokenTrace
-import com.lhstack.tools.agent.model.log.ModelRequestException
 import com.lhstack.tools.agent.model.params.ModelResolver
 import com.lhstack.tools.concurrent.AgentExecutors
 import com.lhstack.tools.db.service.CatalogService
@@ -263,10 +262,16 @@ object MessageProcessor {
         val environment = CodingEnvironmentService.requireEnabled(session.codingEnvironmentId)
         val attachments = MessageStoreService.listAttachmentsByIds(task.sessionId, task.attachments)
         require(attachments.size == task.attachments.size) { "Coding 消息包含无效附件" }
+        val previousSummary = session.config.get("coding_compaction_summary")?.takeIf { it.isJsonPrimitive }?.asString
+        val contextWindow = model.params.contextWindow?.takeIf { it > 0 }
+        val compactionAgent = contextWindow?.let {
+            CodingEnvironmentService.compactionAgentId(environment.config) ?: ContextCompactionService.compactionAgentId()
+        }
         val historyEvents = MessageStoreService.assembledHistoryEvents(
             sessionId = task.sessionId,
             currentTurnId = task.turnId,
-            contextWindow = model.params.contextWindow,
+            // 自动压缩接管预算限制；查询仍执行历史轮数和工具保留规则。
+            contextWindow = model.params.contextWindow.takeIf { compactionAgent == null },
             outputTokens = com.lhstack.tools.agent.model.params.ModelParams.runtimeOutputTokens(model),
         )
         firstTokenTrace.mark("history_loaded")
@@ -289,7 +294,7 @@ object MessageProcessor {
             sessionId = task.sessionId,
             cwd = session.cwd,
             promptId = promptId,
-            compactionSummary = session.config.get("coding_compaction_summary")?.takeIf { it.isJsonPrimitive }?.asString,
+            compactionSummary = if (compactionAgent == null) previousSummary else null,
             cancel = ModelCancel(active.toolSlot),
             project = ideProject,
             turnId = task.turnId,
@@ -297,11 +302,19 @@ object MessageProcessor {
             broadcaster = ::broadcast,
         )
         firstTokenTrace.mark("runtime_assembled")
-        val history = MessageHistorySupport.toModelHistory(
-            events = historyEvents,
-            currentTurnId = task.turnId,
-            includeCurrentTurn = task.resumed,
-        ) + if(task.resumed) ResourceReplaySupport.restore(MessageStoreService.messageEventsForTurn(task.sessionId,task.turnId,true),runtime.tools) else emptyList()
+        val history = MessageHistorySupport.toModelHistory(historyEvents, task.turnId, includeCurrentTurn = false)
+        val resumedMessages = if (task.resumed) {
+            val events = MessageStoreService.messageEventsForTurn(task.sessionId, task.turnId, true)
+            // 当前轮恢复内容是本轮消息，不能误当成历史从重建请求中移除。
+            MessageHistorySupport.toModelHistory(events, task.turnId, includeCurrentTurn = true) +
+                ResourceReplaySupport.restore(events, runtime.tools)
+        } else emptyList()
+        val roundCompaction = if (compactionAgent != null) {
+            CodingAutoCompaction(
+                task, session.cwd, compactionAgent, active.model, previousSummary,
+                session.config.get("coding_compacted_through_event_id")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,
+            ).policy(contextWindow, MessageStoreService.historyTokenRatio(task.sessionId), runtime.preamble, history.size)
+        } else null
         val recorder = UnifiedMessageEventRecorder(
             sessionId = task.sessionId,
             broadcaster = ::broadcast,
@@ -312,9 +325,9 @@ object MessageProcessor {
         val result = ModelRuntime.execute(
             model = model,
             agentMaxTurns = model.params.executionParams.maxToolCallRounds,
-            preamble = runtime.preamble,
+            preamble = if (roundCompaction == null) runtime.preamble else CompactionTranscriptSupport.appendSummary(runtime.preamble, previousSummary),
             promptMessage = promptMessage,
-            history = history,
+            history = history + resumedMessages,
             tools = runtime.tools,
             logContext = ModelLogContext(
                 sourceType = "message",
@@ -331,6 +344,7 @@ object MessageProcessor {
             toolCancelSlot = active.toolSlot,
             continuation = continuation,
             firstTokenTrace = firstTokenTrace,
+            roundCompaction = roundCompaction,
         )
         if (active.modelCancelRequested.get()) return
         result.value.get("usage")?.let { recorder.recordTurnUsage(task.turnId, com.lhstack.tools.llm.Usage.withoutAttribution(it)) }
@@ -361,23 +375,17 @@ object MessageProcessor {
         var current: Throwable? = error
         while (current != null) {
             if (current is ModelRequestCancelledException || current is java.util.concurrent.CancellationException) return true
-            val message = current.message.orEmpty()
-            if ("cancelled" in message.lowercase() || "canceled" in message.lowercase()) return true
             current = current.cause
         }
         return false
     }
 
     private fun handleTaskFailure(task: PendingMessageTask, error: Throwable) {
-        val current = MessageStoreService.messageTaskStatus(task.sessionId, task.id)
-        if (current == null || current.isTerminal()) return
-        if (current != MessageTaskStatus.PROCESSING) return
-        if (discardTurnWithoutModelOutput(task)) return
-        val message = error.message ?: error.toString()
-        if (!finishTaskIfProcessing(task, MessageTaskStatus.FAILED, message)) return
-        val recorder = UnifiedMessageEventRecorder(task.sessionId, broadcaster = ::broadcast)
-        recorder.recordFailure(task.turnId, message)
+        val message = error.message?.takeIf { it.isNotBlank() } ?: error.toString()
+        val eventId = MessageStoreService.failMessageTask(task, message) ?: return
+        notifyMessageEvent(eventId)
         broadcastTask(task, MessageTaskStatus.FAILED)
+        notifySessionUsage(task.sessionId)
     }
 
     private fun finishTaskIfProcessing(task: PendingMessageTask, status: MessageTaskStatus, error: String?): Boolean {

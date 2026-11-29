@@ -49,6 +49,7 @@ class ModelProviderRequest(
     val toolCancelSlot: java.util.concurrent.atomic.AtomicReference<ModelCancel>? = null,
     val appendMessageChannel: AppendMessageChannel = AppendMessageChannel.NONE,
     val continuation: ModelContinuationPort = appendMessageChannel.asContinuationPort(),
+    val roundCompaction: RoundCompactionPolicy? = null,
 )
 
 /** 远程模型列表请求。照抄 RemoteModelsRequest。 */
@@ -88,7 +89,7 @@ object ModelProvider {
             conversationCancel = request.cancel,
             toolCancelSlot = request.toolCancelSlot,
         )
-        val round = executeProviderRound(executor, request, messages, toolRuntime)
+        val round = executeProviderRound(executor, request, messages, toolRuntime, initialBatch?.batchId)
         messages.addAll(round.providerMessages)
         val roundMessages = buildList {
             initialBatch?.historyMessage?.let(::add)
@@ -136,10 +137,11 @@ object ModelProvider {
         request: ModelProviderRequest,
         messages: List<Message>,
         toolRuntime: ToolRuntime,
+        initialBatchId: String?,
     ): ProviderRound {
         return when (request.model.providerKind) {
-            ProviderKind.OPEN_AI -> executeOpenAiRound(executor, request, messages, toolRuntime)
-            ProviderKind.ANTHROPIC -> executeAnthropicRound(executor, request, messages, toolRuntime)
+            ProviderKind.OPEN_AI -> executeOpenAiRound(executor, request, messages, toolRuntime, initialBatchId)
+            ProviderKind.ANTHROPIC -> executeAnthropicRound(executor, request, messages, toolRuntime, initialBatchId)
         }
     }
 
@@ -149,6 +151,7 @@ object ModelProvider {
         request: ModelProviderRequest,
         messages: List<Message>,
         toolRuntime: ToolRuntime,
+        initialBatchId: String?,
     ): ProviderRound {
         val client = OpenAiClient(
             OpenAiClientParams(
@@ -177,7 +180,10 @@ object ModelProvider {
                     maxToolRounds = request.maxTurns,
                     maxRetries = request.maxRetries,
                     retryIntervalMs = request.retryIntervalMs,
-                )
+                ).apply {
+                    initialContinuationBatchId = initialBatchId
+                    roundBudget = request.roundCompaction?.let { RoundContextBudget(it, messages) }
+                }
                 if (request.streamed) {
                     client.stream(chatRequest, toolRuntime, request.cancel, request.appendMessageChannel, request.continuation)
                 } else {
@@ -198,7 +204,10 @@ object ModelProvider {
                     maxToolRounds = request.maxTurns,
                     maxRetries = request.maxRetries,
                     retryIntervalMs = request.retryIntervalMs,
-                )
+                ).apply {
+                    initialContinuationBatchId = initialBatchId
+                    roundBudget = request.roundCompaction?.let { RoundContextBudget(it, messages) }
+                }
                 client.responses(responsesRequest, toolRuntime, request.cancel, request.appendMessageChannel, request.continuation)
             }
         }
@@ -210,6 +219,7 @@ object ModelProvider {
         request: ModelProviderRequest,
         messages: List<Message>,
         toolRuntime: ToolRuntime,
+        initialBatchId: String?,
     ): ProviderRound {
         val client = AnthropicClient(
             AnthropicClientParams(
@@ -235,7 +245,10 @@ object ModelProvider {
             maxToolRounds = request.maxTurns,
             maxRetries = request.maxRetries,
             retryIntervalMs = request.retryIntervalMs,
-        )
+        ).apply {
+            initialContinuationBatchId = initialBatchId
+            roundBudget = request.roundCompaction?.let { RoundContextBudget(it, messages) }
+        }
         return if (request.streamed) {
             client.stream(messageRequest, toolRuntime, request.cancel, request.appendMessageChannel, request.continuation)
         } else {
