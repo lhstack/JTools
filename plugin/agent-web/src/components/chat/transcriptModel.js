@@ -56,6 +56,18 @@ export function toolKind(event) {
 const values = (items) => Array.isArray(items) ? items : []
 const filesFrom = (args) => values(args.files ?? args.edits ?? (args.path ? [args] : []))
 const pathsOf = (files) => [...new Set(files.map((file) => file?.path).filter(Boolean))]
+const pathSummary = (paths) => paths.length > 1 ? `${paths[0]} +${paths.length - 1}` : paths[0] ?? ''
+const resourceNames = new Set(['view_image', 'view_audio', 'view_video', 'view_files'])
+function toolSummary(name, kind, args, paths) {
+  if (kind === 'run') return text(args.command, args.cmd, args.description)
+  if (name === 'search_project_text') return [text(args.text), text(args.file_name_glob)].filter(Boolean).join(' · ')
+  if (name === 'ask_user') return text(args.question)
+  if (name === 'skills_view') return [text(args.name), text(args.scope), text(args.path)].filter(Boolean).join(' · ')
+  if (name === 'skills_list') return text(args.scope)
+  if (name === 'cli') return text(args.command)
+  if (resourceNames.has(name)) return pathSummary(pathsOf(values(args.resources))) || pathSummary(paths)
+  return pathSummary(paths) || text(args.query, args.pattern, args.url, args.title, args.task) || values(args.queries).join('、')
+}
 const block = (label, body, tone = '') => ({ label, body, tone })
 function lineOutput(file) {
   if (!Array.isArray(file.lines)) return text(file.content, file.text)
@@ -73,10 +85,8 @@ export function toolPresentation(event) {
   const paths = pathsOf(requested.length ? requested : returned)
   const state = event.status === 'cancelled' || data.cancelled ? 'cancelled'
     : event.status === 'failed' || data.success === false || data.timed_out ? 'failed' : event.status
-  const label = ({ run: name === 'run_background' ? '后台运行' : '运行', read: '读取', edit: '编辑', write: '写入', search: '搜索' })[kind] || name
-  const summary = kind === 'run' ? text(args.command, args.cmd, args.description)
-    : paths.length ? paths.length === 1 ? paths[0] : `${paths[0]} +${paths.length - 1}`
-      : text(args.query, args.pattern, args.url, args.title, args.task) || values(args.queries).join('、')
+  const label = ({ run: name === 'run_background' ? '后台运行' : '运行', read: '读取', edit: '编辑', write: '写入', search: '搜索' })[kind] || (name === 'ask_user' ? '询问' : name)
+  const summary = toolSummary(name, kind, args, paths)
   const blocks = []
   if (kind === 'run') {
     if (summary) blocks.push(block('命令', summary, 'command'))
