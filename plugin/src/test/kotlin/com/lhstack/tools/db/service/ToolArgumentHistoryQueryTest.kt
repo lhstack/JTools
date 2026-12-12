@@ -11,7 +11,7 @@ import kotlin.test.*
 
 class ToolArgumentHistoryQueryTest {
     @Test
-    fun `invalid calls are excluded before tool retention turn selection and token budgeting`() = database { db ->
+    fun `invalid calls are excluded before tool retention and turn selection`() = database { db ->
         insert(db, 1, "valid", "user_message", JsonObject().apply { addProperty("estimated_tokens", 5) })
         insert(db, 2, "valid", "tool_call", toolContext("{}", 20))
         val invalid = listOf("null", "[]", "1", "false", "\"{}\"")
@@ -20,10 +20,7 @@ class ToolArgumentHistoryQueryTest {
         }
         insert(db, 8, "raw", "tool_call", toolContext("{}", 10000).apply { addProperty("raw_arguments", "{invalid") })
         insert(db, 9, "missing", "tool_call", JsonObject().apply { addProperty("estimated_tokens", 10000) })
-        assertEquals(listOf(1L, 2L), selected(db, retention = 1, rounds = 1, budget = 25))
-        assertEquals(listOf(2L), selected(db, retention = 1, rounds = 1, budget = 20))
-        assertEquals(emptyList(), selected(db, retention = 1, rounds = 1, budget = 19))
-        assertEquals(25L, remainingTokens(db))
+        assertEquals(listOf(1L, 2L), selected(db, retention = 1, rounds = 1))
         db.createStatement().use { statement ->
             statement.executeQuery("select count(*) from message_events").use { rows ->
                 assertTrue(rows.next()); assertEquals(9, rows.getInt(1))
@@ -37,14 +34,21 @@ class ToolArgumentHistoryQueryTest {
             add("raw_arguments", JsonNull.INSTANCE)
             addProperty("result", "business error")
         })
-        assertEquals(listOf(1L), selected(db, retention = 1, rounds = 1, budget = 20))
-        assertEquals(20L, remainingTokens(db))
+        assertEquals(listOf(1L), selected(db, retention = 1, rounds = 1))
     }
 
-    private fun selected(db: Connection, retention: Int, rounds: Int, budget: Int): List<Long> {
-        val parameters = mapOf("sessionId" to 1, "currentTurnId" to "current", "maxRounds" to rounds, "toolRetention" to retention, "budget" to budget)
+    @Test
+    fun `preview and real requests both select runtime deliveries and honor current turn exclusion`() = database { db ->
+        insert(db, 1, "old", "runtime_delivery", JsonObject())
+        insert(db, 2, "current", "user_message", JsonObject())
+        assertEquals(listOf(1L, 2L), selected(db, retention = 1, rounds = 2, current = null))
+        assertEquals(listOf(1L), selected(db, retention = 1, rounds = 2))
+    }
+
+    private fun selected(db: Connection, retention: Int, rounds: Int, current: String? = "current"): List<Long> {
+        val parameters = mapOf("sessionId" to 1, "currentTurnId" to current, "maxRounds" to rounds, "toolRetention" to retention)
         val names = mutableListOf<String>()
-        val sql = Regex("#\\{(\\w+)}").replace(query("selectContextHistoryEvents")) {
+        val sql = Regex("#\\{(\\w+)(?:,[^}]+)?}").replace(query("selectContextHistoryEvents")) {
             names += it.groupValues[1]; "?"
         }
         return db.prepareStatement(sql).use { statement ->
@@ -52,12 +56,6 @@ class ToolArgumentHistoryQueryTest {
             statement.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getLong("id")) } }
         }
     }
-
-    private fun remainingTokens(db: Connection): Long =
-        db.prepareStatement(query("selectRemainingHistoryTokens").replace("#{sessionId}", "?")).use { statement ->
-            statement.setLong(1, 1)
-            statement.executeQuery().use { rows -> assertTrue(rows.next()); rows.getLong(1) }
-        }
 
     private fun query(method: String) = MessageEventMapper::class.java.methods.single { it.name == method }
         .getAnnotation(Select::class.java).value.joinToString(" ")

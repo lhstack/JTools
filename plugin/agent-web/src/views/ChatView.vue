@@ -1,11 +1,15 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown, ArrowUp, Close, Cpu, Delete, EditPen, MagicStick, MoreFilled, Paperclip, Plus, Refresh, Setting, VideoPause } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, ChatLineSquare, Close, Cpu, Delete, EditPen, MagicStick, MoreFilled, Paperclip, Plus, Refresh, Setting, VideoPause } from '@element-plus/icons-vue'
 import { hostState as s, api, invoke } from '../bridge/jcefBridge'
 import { consumeMessageTask, messageTasksForSession, replaceMessageTasks } from '../realtime/messageTaskStore.js'
 import ImagePreview from '../components/chat/ImagePreview.vue'
 import ConversationTimeline from '../components/chat/ConversationTimeline.vue'
+import PromptFilesDialog from '../components/chat/PromptFilesDialog.vue'
+import RuntimeEventCard from '../components/chat/RuntimeEventCard.vue'
+import RuntimeDrawer from '../components/chat/RuntimeDrawer.vue'
+import QuestionCard from '../components/chat/QuestionCard.vue'
 import MessageTaskPanel from '../components/chat/MessageTaskPanel.vue'
 import ModelParamsForm from '../components/model/ModelParamsForm.vue'
 import { isImageAttachment, attachmentUrl, loadAttachmentPreview, attachmentImageSource } from '../components/chat/attachmentUtils.js'
@@ -43,6 +47,15 @@ const reasoningConfig = ref(null)
 const modelSettingsPopoverVisible = ref(false)
 const reasoningPopoverVisible = ref(false)
 const moreMenuVisible = ref(false)
+const promptFilesVisible = ref(false)
+const expandedRuntimeDrawer = ref(null)
+const toolbarButtons = [
+  { label: '新建会话', icon: Plus, action: openSessionDialog },
+  { label: '刷新会话', icon: Refresh, action: refreshCache },
+  { label: '清空会话', icon: Delete, action: clear },
+  { label: '会话管理', icon: ChatLineSquare, action: () => open('sessions') },
+  { label: '提示词附件', icon: Paperclip, action: () => { promptFilesVisible.value = true } },
+]
 const modelSettingsMenu = ref(null)
 const reasoningSettingsMenu = ref(null)
 const settingsSelectExpanded = ref(false)
@@ -62,6 +75,7 @@ const compactionInProgress = computed(() => context.value.compaction_status === 
 const sessionRunning = computed(() => tasks.value.some((item) => ['pending', 'processing'].includes(item.status)))
 const contextHint = computed(() => {
   if (compactionInProgress.value) return '压缩中'
+  if (context.value.estimate_error) return '估算不可用'
   const tokens = Number(context.value.estimated_tokens || 0).toLocaleString()
   const window = context.value.context_window ? ` / ${Number(context.value.context_window).toLocaleString()}` : ' / 未设置上限'
   return `${tokens}${window}`
@@ -278,6 +292,26 @@ async function closeFileContextChip() {
   await invoke('fileContext.toggle', { enabled: false })
 }
 const events = computed(() => s.events || [])
+const runtimeEvents = computed(() => s.activeRuntimeEvents || events.value.filter(event => event.status === 'running'))
+const waitingQuestions = computed(() => runtimeEvents.value.filter(event => event.event_type === 'user_question'))
+const questionBatch = computed(() => {
+  const ordered = [...waitingQuestions.value].sort((a, b) => Number(a.id) - Number(b.id))
+  return ordered.filter(event => event.turn_id === ordered[0]?.turn_id)
+})
+const backgroundTasks = computed(() => runtimeEvents.value.filter(event => event.event_type === 'background_task'))
+watch(() => [s.currentSessionId, !!waitingQuestions.value.length, !!backgroundTasks.value.length],
+  ([session, hasQuestions, hasTasks], [previous, hadQuestions, hadTasks] = []) => {
+    const preferred = hasQuestions ? 'question' : hasTasks ? 'background' : null
+    if (session !== previous || (hasQuestions && !hadQuestions) || (!hadQuestions && !hadTasks)) {
+      expandedRuntimeDrawer.value = preferred
+    } else if ((expandedRuntimeDrawer.value === 'question' && !hasQuestions) ||
+               (expandedRuntimeDrawer.value === 'background' && !hasTasks)) {
+      expandedRuntimeDrawer.value = preferred
+    }
+  }, { immediate: true })
+function toggleRuntimeDrawer(kind) {
+  expandedRuntimeDrawer.value = expandedRuntimeDrawer.value === kind ? null : kind
+}
 const tasks = computed(() => messageTasksForSession(s.currentSessionId))
 const processingTask = computed(() => tasks.value.find((item) => item.status === 'processing') || null)
 const previewImage = ref(null)
@@ -474,10 +508,25 @@ function onEventLoaded(detail) {
   s.events = next
 }
 
-function deleteTurn(turn) {
+async function deleteTurn(turn) {
   const turnId = turn?.turnId || turn?.turn_id
   if (!turnId) return
-  invoke('timeline.deleteTurn', { turnId })
+  const sessionId = s.currentSessionId
+  try {
+    await ElMessageBox.confirm('将删除这一轮的消息及执行记录，此操作无法撤销。', '删除这轮对话？', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+      autofocus: false,
+      closeOnClickModal: false
+    })
+    if (s.currentSessionId !== sessionId) return
+    await api('timeline.deleteTurn', { turnId })
+  } catch (error) {
+    if (error === 'cancel' || error === 'close') return
+    ElMessage.error(error?.message || String(error))
+  }
 }
 
 async function uploadTaskAttachments() {
@@ -1104,13 +1153,12 @@ function drop(event) {
       <el-select :model-value="s.currentSessionId" placeholder="暂无会话" @change="id => invoke('session.select', { id })">
         <el-option v-for="item in s.sessions" :key="item.id" :value="item.id" :label="`[项目] ${item.name}`" />
       </el-select>
-      <el-button :icon="Plus" text @click="openSessionDialog" />
-      <el-button :icon="Refresh" text title="刷新会话" @click="refreshCache" />
-      <el-button :icon="Delete" text title="清空会话" @click="clear" />
-      <el-button text title="会话管理" @click="open('sessions')">会话</el-button>
+      <el-tooltip v-for="button in toolbarButtons" :key="button.label" :content="button.label" placement="bottom" :show-after="250">
+        <el-button :icon="button.icon" text :aria-label="button.label" @click="button.action" />
+      </el-tooltip>
       <el-popover :visible="moreMenuVisible" placement="bottom-end" :width="168" trigger="manual" popper-class="chat-more-popper">
         <template #reference>
-          <el-button text :icon="MoreFilled" title="更多" @click="moreMenuVisible = !moreMenuVisible" />
+          <el-button text :icon="MoreFilled" title="更多" aria-label="更多" @click="moreMenuVisible = !moreMenuVisible" />
         </template>
         <div class="chat-more-menu">
           <button type="button" @click="moreMenuVisible = false; open('catalog')">模型配置</button>
@@ -1125,6 +1173,7 @@ function drop(event) {
         </div>
       </el-popover>
     </header>
+    <PromptFilesDialog v-model="promptFilesVisible" />
 
     <section ref="messageList" class="message-list" @scroll="handleConversationScroll">
       <el-empty v-if="!s.currentSessionId" :image-size="72" description="暂无会话。请先配置可用的编码环境和模型，再点击右上角新建会话。" />
@@ -1136,6 +1185,7 @@ function drop(event) {
         :message-tasks="tasks"
         :attachment-url="eventAttachmentUrl"
         :load-event-detail="loadEventDetail"
+        dock-runtime
         @delete-turn="deleteTurn"
         @event-loaded="onEventLoaded"
         @layout-changed="onTimelineLayoutChanged"
@@ -1143,6 +1193,17 @@ function drop(event) {
     </section>
 
     <footer class="composer">
+      <div v-if="backgroundTasks.length || waitingQuestions.length" class="runtime-dock" :key="s.currentSessionId">
+        <RuntimeDrawer v-if="questionBatch.length" kind="question" title="待答问题" :count="waitingQuestions.length"
+          :expanded="expandedRuntimeDrawer === 'question'" @toggle="toggleRuntimeDrawer('question')">
+          <QuestionCard :key="questionBatch[0].turn_id" :questions="questionBatch" :session-id="s.currentSessionId"
+            :collecting="processingTask?.turn_id === questionBatch[0].turn_id" />
+        </RuntimeDrawer>
+        <RuntimeDrawer v-if="backgroundTasks.length" kind="background" title="后台任务" :count="backgroundTasks.length"
+          :expanded="expandedRuntimeDrawer === 'background'" @toggle="toggleRuntimeDrawer('background')">
+          <RuntimeEventCard v-for="event in backgroundTasks" :key="event.id" :event="event" :session-id="s.currentSessionId" interactive />
+        </RuntimeDrawer>
+      </div>
       <el-alert v-if="visibleSendError" :title="visibleSendError.title" type="error" show-icon :key="visibleSendError.title" @close="sendError = null">
         <div class="composer-error-detail">{{ visibleSendError.detail }}</div>
       </el-alert>
@@ -1454,11 +1515,14 @@ function drop(event) {
   </el-dialog>
   <el-dialog v-model="contextVisible" title="上下文管理" width="560px" append-to-body>
     <div class="context-overview">
-      <el-progress type="dashboard" :percentage="Number(context.percent || 0)" :format="formatContextPercent" :width="120" />
+      <el-progress v-if="!context.estimate_error" type="dashboard" :percentage="Math.min(100, Number(context.percent || 0))" :format="formatContextPercent" :width="120" />
       <div>
-        <h3>{{ Number(context.estimated_tokens || 0).toLocaleString() }} tokens</h3>
-        <p>下一轮模型请求的有效上下文估算</p>
-        <p class="context-breakdown">历史 {{ Number(context.history_tokens || 0).toLocaleString() }} · 预留 {{ Number(context.reserved_tokens || 0).toLocaleString() }}{{ context.context_window ? ` · 窗口 ${Number(context.context_window).toLocaleString()}` : '' }}</p>
+        <p v-if="context.estimate_error" class="context-warning">上下文估算不可用：{{ context.estimate_error }}</p>
+        <template v-else>
+          <h3>{{ Number(context.estimated_tokens || 0).toLocaleString() }} tokens</h3>
+          <p>下一轮模型请求的输入估算（不含尚未发送的输入）</p>
+          <p class="context-breakdown">历史 {{ Number(context.history_tokens || 0).toLocaleString() }} · 提示词与工具等 {{ Number(context.reserved_tokens || 0).toLocaleString() }}{{ context.context_window ? ` · 窗口 ${Number(context.context_window).toLocaleString()}` : '' }}{{ context.reserved_output_tokens ? ` · 输出预留 ${Number(context.reserved_output_tokens).toLocaleString()}` : '' }}</p>
+        </template>
         <p v-if="!context.compaction_agent_configured" class="context-warning">未配置压缩 Agent，无法手动压缩。</p>
         <p v-else-if="sessionRunning" class="context-warning">会话运行中，请先等待当前任务结束。</p>
       </div>
@@ -1504,3 +1568,33 @@ function drop(event) {
  </el-dialog>
  </main>
 </template>
+
+<style scoped>
+.chat {
+  --chat-running: #265da8;
+  --chat-thinking: #6946b0;
+  --chat-waiting: #875000;
+  --chat-on-waiting: #fff;
+  --chat-success: #236c50;
+  --chat-failed: #aa3547;
+}
+:global(html.dark) .chat {
+  --chat-running: #8fbaff;
+  --chat-thinking: #c5aaff;
+  --chat-waiting: #ffc679;
+  --chat-on-waiting: #321d06;
+  --chat-success: #7ed9af;
+  --chat-failed: #ff9baa;
+}
+.chat-top { gap: 3px; background: linear-gradient(100deg, color-mix(in srgb, var(--chat-thinking) 7%, var(--jb-panel)), var(--jb-panel) 75%); }
+.chat-top :deep(.el-select) { min-width: 50px; }
+.chat-top :deep(.el-button) { flex: none; width: 27px; height: 28px; margin: 0; padding: 0; }
+.message-list { background: radial-gradient(ellipse at 10% 0%, color-mix(in srgb, var(--chat-thinking) 5%, transparent), transparent 52%) var(--jb-bg); }
+.composer { background: var(--jb-bg); }
+.composer-box { border-color: color-mix(in srgb, var(--chat-running) 21%, var(--jb-border)); box-shadow: 0 3px 12px color-mix(in srgb, #000 10%, transparent); }
+.composer-box:focus-within { border-color: color-mix(in srgb, var(--chat-running) 58%, var(--jb-border)); }
+.runtime-dock { display: grid; gap: 6px; min-width: 0; }
+@media (prefers-reduced-motion: no-preference) { .composer-box { transition: border-color .16s; } }
+@media (prefers-reduced-motion: reduce) { .composer-input :deep(.el-textarea__inner) { transition: none; } }
+@media (max-width: 520px) { .runtime-dock { max-height: min(320px, 44vh); overflow-y: auto; } }
+</style>

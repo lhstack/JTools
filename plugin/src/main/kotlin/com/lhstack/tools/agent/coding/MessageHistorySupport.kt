@@ -17,8 +17,8 @@ import com.lhstack.tools.llm.UserContent
 object MessageHistorySupport {
     fun toModelHistory(
         events: List<MessageEventRecord>,
-        currentTurnId: String,
-        includeCurrentTurn: Boolean,
+        currentTurnId: String? = null,
+        includeCurrentTurn: Boolean = false,
         maxHistoryRounds: Int? = null,
     ): List<Message> {
         val currentTurnEvents = mutableListOf<MessageEventRecord>()
@@ -46,7 +46,7 @@ object MessageHistorySupport {
                 MessageEventStatus.FAILED,
                 MessageEventStatus.CANCELLED,
             )
-            MessageEventType.USER_MESSAGE, MessageEventType.APPEND_MESSAGE -> event.status in setOf(
+            MessageEventType.USER_MESSAGE, MessageEventType.APPEND_MESSAGE, MessageEventType.RUNTIME_DELIVERY -> event.status in setOf(
                 MessageEventStatus.COMPLETED,
                 MessageEventStatus.FAILED,
                 MessageEventStatus.CANCELLED,
@@ -63,6 +63,7 @@ object MessageHistorySupport {
     private fun isAllowed(event: MessageEventRecord): Boolean = event.eventType in setOf(
         MessageEventType.USER_MESSAGE,
         MessageEventType.APPEND_MESSAGE,
+        MessageEventType.RUNTIME_DELIVERY,
         MessageEventType.TOOL_CALL,
         MessageEventType.MODEL_REPLY,
     ) && event.context?.get("extra")?.takeIf { it.isJsonObject }?.asJsonObject?.get("type")
@@ -81,8 +82,10 @@ object MessageHistorySupport {
             val context = event.context ?: return@forEach
             when (event.eventType) {
                 MessageEventType.USER_MESSAGE, MessageEventType.APPEND_MESSAGE -> {
-                    messages += CodingAttachmentPrompt.historicalUserMessageFromEvent(context)
+                    messages += CodingRuntimeDelivery.questionReplyText(context)?.let { Message.user(it) }
+                        ?: CodingAttachmentPrompt.historicalUserMessageFromEvent(context)
                 }
+                MessageEventType.RUNTIME_DELIVERY -> messages += Message.user(CodingRuntimeDelivery.text(context))
                 MessageEventType.MODEL_REPLY -> {
                     val text = context.get("response")?.takeIf { it.isJsonPrimitive }?.asString
                         ?: context.get("text")?.takeIf { it.isJsonPrimitive }?.asString

@@ -7,7 +7,9 @@ import com.lhstack.tools.agent.model.log.ModelLogContext
 import com.lhstack.tools.agent.model.params.ModelResolver
 import com.lhstack.tools.db.service.AgentService
 import com.lhstack.tools.db.service.CatalogService
+import com.lhstack.tools.db.service.ChatSessionRecord
 import com.lhstack.tools.db.service.ChatSessionService
+import com.lhstack.tools.db.service.CodingEnvironmentRecord
 import com.lhstack.tools.db.service.CodingEnvironmentService
 import com.lhstack.tools.db.service.MessageStoreService
 import com.lhstack.tools.db.service.SettingService
@@ -28,19 +30,61 @@ object ContextCompactionService {
         SettingService.setting(SETTING_KEY)?.trim()?.takeIf { it.isNotEmpty() }?.toLongOrNull()?.takeIf { it > 0 }
 
     fun contextStatus(sessionId: Long): JsonObject {
-        val status = MessageStoreService.messageContextStatus(sessionId)
-        val session = ChatSessionService.sessionById(sessionId)
-        val environmentAgent = session?.codingEnvironmentId?.let(CodingEnvironmentService::environmentById)
-            ?.let { CodingEnvironmentService.compactionAgentId(it.config) }
-        status.addProperty("compaction_agent_configured", environmentAgent != null || compactionAgentId() != null)
+        val session = requireSession(sessionId)
+        val status = MessageStoreService.messageContextStatus(sessionId, session.config)
+        val environment = CodingEnvironmentService.environmentById(session.codingEnvironmentId)
+        val agentId = environment?.let { CodingEnvironmentService.compactionAgentId(it.config) } ?: compactionAgentId()
+        status.addProperty("compaction_agent_configured", agentId != null)
+        try {
+            val preview = preview(session, requireNotNull(environment?.takeIf { it.enabled }) { "编码环境不存在或已停用" })
+            val size = preview.measure(previousSummary(session), trimToWindow = agentId == null)
+            status.addProperty("estimated_tokens", size.input)
+            status.addProperty("history_tokens", size.history)
+            status.addProperty("reserved_tokens", size.fixedInput)
+            status.addProperty("reserved_output_tokens", size.reservedOutput)
+            preview.window?.let { window ->
+                status.addProperty("context_window", window)
+                status.addProperty("percent", kotlin.math.round(size.input.toDouble() / window * 10000.0) / 100.0)
+            }
+        } catch (error: Exception) {
+            // 无法组装有效请求时不展示假占用，仍允许查看会话或修正配置。
+            status.addProperty("estimate_error", error.message ?: error.javaClass.simpleName)
+        }
         return status
+    }
+
+    private fun requireSession(sessionId: Long): ChatSessionRecord = ChatSessionService.sessionById(sessionId)
+        ?: throw IllegalArgumentException("Coding 会话 `$sessionId` 不存在")
+
+    private fun previousSummary(session: ChatSessionRecord): String? =
+        session.config.get("coding_compaction_summary")?.takeIf { it.isJsonPrimitive }?.asString
+
+    private class Preview(
+        val window: Long?,
+        val basePreamble: String,
+        val events: List<MessageEventRecord>,
+        val estimate: CodingContextEstimate,
+    ) {
+        fun measure(summary: String?, trimToWindow: Boolean = false, through: Long? = null): CodingContextEstimate.Size {
+            val preamble = CompactionTranscriptSupport.appendSummary(basePreamble, summary)
+            val retained = if (through == null) events else events.filter { it.id > through }
+            return estimate.measure(preamble, estimate.history(retained, preamble, emptyList(), trimToWindow))
+        }
+    }
+
+    private fun preview(session: ChatSessionRecord, environment: CodingEnvironmentRecord): Preview {
+        val model = CodingContextEstimate.resolveModel(session)
+        // 使用完整轮次工具集合，仅构建定义，不启动任何工具或网络请求。
+        val runtime = CodingRuntimeSupport.assemble(model, environment, session.id, session.cwd, session.promptId,
+            turnId = "context-preview")
+        return Preview(model.params.contextWindow?.takeIf { it > 0 }, runtime.preamble,
+            MessageStoreService.assembledHistoryEvents(session.id), CodingContextEstimate(model, runtime))
     }
 
     fun compact(sessionId: Long): JsonObject = start(sessionId)
 
     fun start(sessionId: Long): JsonObject {
-        val session = ChatSessionService.sessionById(sessionId)
-            ?: throw IllegalArgumentException("Coding 会话 `$sessionId` 不存在")
+        val session = requireSession(sessionId)
         val environment = CodingEnvironmentService.requireEnabled(session.codingEnvironmentId)
         val agentId = CodingEnvironmentService.compactionAgentId(environment.config) ?: compactionAgentId()
             ?: throw IllegalStateException("当前编码环境和全局设置都未配置压缩 Agent")
@@ -49,14 +93,15 @@ object ContextCompactionService {
         try {
             val events = MessageStoreService.codingCompactionEvents(sessionId)
             require(events.isNotEmpty()) { "当前 Coding 会话没有可压缩的消息事件" }
-            val estimatedBefore = events.sumOf { event ->
-                event.context?.get("estimated_tokens")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
-            }
+            val previous = previousSummary(session)
+            val preview = preview(session, environment)
+            val estimatedBefore = preview.measure(previous).input
             val compactionId = MessageStoreService.createContextCompaction(sessionId, agentId, estimatedBefore)
-            val prompt = CompactionTranscriptSupport.prompt(events)
             MessageProcessor.notifySessionUsage(sessionId)
             AgentExecutors.shared.submit {
-                runCatching { runCompaction(session.cwd, sessionId, compactionId, agentId, events, prompt) }
+                runCatching {
+                    runCompaction(session.cwd, sessionId, compactionId, agentId, events, preview, previous, estimatedBefore)
+                }
                     .onFailure { error ->
                         val noticeId = runCatching {
                             MessageStoreService.failContextCompaction(compactionId, error.message ?: error.toString())
@@ -79,16 +124,17 @@ object ContextCompactionService {
         compactionId: Long,
         agentId: Long,
         events: List<MessageEventRecord>,
-        prompt: String,
-    ): JsonObject {
-        val output = executeCompactionAgent(agentId, cwd, compactionId, prompt)
-        val summary = CompactionTranscriptSupport.persistSummary(output.response, events)
-        require(summary.isNotBlank()) { "上下文压缩 Agent 未返回摘要" }
-        val estimatedAfter = MessageEventSupport.estimateHistoryTokens(
-            summary,
-            MessageStoreService.historyTokenRatio(sessionId),
-        )
+        preview: Preview,
+        previous: String?,
+        estimatedBefore: Long,
+    ) {
+        val output = executeCompactionAgent(agentId, cwd, compactionId, CompactionTranscriptSupport.prompt(events, previous))
+        val summary = CompactionTranscriptSupport.mergeSummary(output.response, previous.orEmpty(), CompactionTranscriptSupport.fileCheckpoint(events))
         val lastEventId = events.last().id
+        val estimatedAfter = preview.measure(summary, through = lastEventId).input
+        require(estimatedAfter < estimatedBefore) {
+            "上下文压缩未减少占用（$estimatedBefore → $estimatedAfter token），保留原摘要和历史"
+        }
         val noticeId = MessageStoreService.completeContextCompaction(
             compactionId = compactionId,
             sessionId = sessionId,
@@ -99,12 +145,6 @@ object ContextCompactionService {
             usage = output.usage,
         )
         MessageProcessor.notifyMessageEvent(noticeId)
-        return JsonObject().apply {
-            addProperty("compaction_id", compactionId)
-            addProperty("notice_id", noticeId)
-            addProperty("summary", summary)
-            add("context", contextStatus(sessionId))
-        }
     }
 
     internal data class CompactionOutput(val response: String, val modelLogId: Long, val usage: com.google.gson.JsonElement?)

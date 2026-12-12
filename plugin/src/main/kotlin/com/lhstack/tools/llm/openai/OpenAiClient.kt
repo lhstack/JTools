@@ -668,6 +668,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
             total.historyMessages.add(claimed.historyMessage)
             awaitingDelivery.add(claimed.batchId)
         }
+        if (toolBatch.pauseTurn) return LoopResult(false, nextRounds)
         return LoopResult(true, nextRounds)
     }
 
@@ -707,6 +708,7 @@ class OpenAiClient(private val params: OpenAiClientParams) {
             total.historyMessages.add(claimed.historyMessage)
             awaitingDelivery.add(claimed.batchId)
         }
+        if (toolBatch.pauseTurn) return LoopResult(false, nextRounds)
         return LoopResult(true, nextRounds)
     }
 

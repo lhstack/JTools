@@ -1,5 +1,6 @@
 package com.lhstack.tools.db.service
 
+import com.lhstack.tools.agent.coding.MessageProcessor
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper
 import com.google.gson.JsonObject
 import com.lhstack.tools.agent.coding.CodingSessionSupport
@@ -154,7 +155,7 @@ object ChatSessionService {
 
     fun deleteSession(id: Long) {
         val session = sessionById(id) ?: throw IllegalArgumentException("会话 `$id` 不存在")
-        MessageStoreService.clearSession(session.id)
+        MessageProcessor.clearSession(session.id)
         AgentDatabase.execute { databaseSession ->
             val changed = databaseSession.getMapper(ChatSessionMapper::class.java).deleteById(session.id)
             require(changed > 0) { "会话 `$id` 不存在" }

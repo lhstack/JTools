@@ -2,6 +2,7 @@ package com.lhstack.tools.llm.provider
 
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.lhstack.tools.llm.anthropic.AnthropicClient
 import com.lhstack.tools.llm.anthropic.AnthropicClientParams
 import com.lhstack.tools.llm.anthropic.AnthropicMessageRequest
@@ -51,6 +52,40 @@ class ModelProviderRequest(
     val continuation: ModelContinuationPort = appendMessageChannel.asContinuationPort(),
     val roundCompaction: RoundCompactionPolicy? = null,
 )
+
+internal class ProviderRequestInput(
+    private val model: ResolvedModelConfig,
+    private val additionalParams: JsonElement?,
+    private val tools: List<ToolDefinition>,
+    private val stream: Boolean = model.stream,
+    private val maxTurns: Int = 1,
+    private val maxRetries: Int = 0,
+    private val retryIntervalMs: Long = 0,
+) {
+    fun chat(preamble: String, messages: List<Message>) = OpenAiChatRequest.fromRuntime(
+        model.modelId, preamble, messages, model.params, model.openaiProviderType,
+        additionalParams, tools, stream, maxTurns, maxRetries, retryIntervalMs,
+    )
+
+    fun responses(preamble: String, messages: List<Message>) = OpenAiResponsesRequest.fromRuntime(
+        model.modelId, preamble, messages, model.params, model.openaiProviderType,
+        additionalParams, tools, stream, maxTurns, maxRetries, retryIntervalMs,
+    )
+
+    fun anthropic(preamble: String, messages: List<Message>) = AnthropicMessageRequest.fromRuntime(
+        model.modelId, preamble, messages, model.params, additionalParams, tools,
+        stream, maxTurns, maxRetries, retryIntervalMs,
+    )
+
+    /** 与实际发送共用供应商请求构建器，不执行请求。 */
+    fun body(preamble: String, messages: List<Message>): JsonObject = when (model.providerKind) {
+        ProviderKind.ANTHROPIC -> anthropic(preamble, messages).body()
+        ProviderKind.OPEN_AI -> when (model.api) {
+            OpenAiApi.COMPLETIONS -> chat(preamble, messages).body
+            OpenAiApi.RESPONSES -> responses(preamble, messages).body
+        }
+    }
+}
 
 /** 远程模型列表请求。照抄 RemoteModelsRequest。 */
 class RemoteModelsRequest(
@@ -166,21 +201,10 @@ object ModelProvider {
                 firstTokenTrace = request.firstTokenTrace,
             )
         )
+        val input = request.providerInput()
         return when (request.model.api) {
             OpenAiApi.COMPLETIONS -> {
-                val chatRequest = OpenAiChatRequest.fromRuntime(
-                    modelId = request.model.modelId,
-                    preamble = request.preamble,
-                    messages = messages,
-                    params = request.model.params,
-                    openaiProviderType = client.openaiProviderType(),
-                    additionalParams = request.additionalParams,
-                    tools = request.toolDefinitions,
-                    stream = request.streamed,
-                    maxToolRounds = request.maxTurns,
-                    maxRetries = request.maxRetries,
-                    retryIntervalMs = request.retryIntervalMs,
-                ).apply {
+                val chatRequest = input.chat(request.preamble, messages).apply {
                     initialContinuationBatchId = initialBatchId
                     roundBudget = request.roundCompaction?.let { RoundContextBudget(it, messages) }
                 }
@@ -192,19 +216,7 @@ object ModelProvider {
             }
 
             OpenAiApi.RESPONSES -> {
-                val responsesRequest = OpenAiResponsesRequest.fromRuntime(
-                    modelId = request.model.modelId,
-                    preamble = request.preamble,
-                    messages = messages,
-                    params = request.model.params,
-                    openaiProviderType = client.openaiProviderType(),
-                    additionalParams = request.additionalParams,
-                    tools = request.toolDefinitions,
-                    stream = request.streamed,
-                    maxToolRounds = request.maxTurns,
-                    maxRetries = request.maxRetries,
-                    retryIntervalMs = request.retryIntervalMs,
-                ).apply {
+                val responsesRequest = input.responses(request.preamble, messages).apply {
                     initialContinuationBatchId = initialBatchId
                     roundBudget = request.roundCompaction?.let { RoundContextBudget(it, messages) }
                 }
@@ -234,18 +246,7 @@ object ModelProvider {
                 firstTokenTrace = request.firstTokenTrace,
             )
         )
-        val messageRequest = AnthropicMessageRequest.fromRuntime(
-            modelId = request.model.modelId,
-            preamble = request.preamble,
-            messages = messages,
-            params = request.model.params,
-            additionalParams = request.additionalParams,
-            tools = request.toolDefinitions,
-            stream = request.streamed,
-            maxToolRounds = request.maxTurns,
-            maxRetries = request.maxRetries,
-            retryIntervalMs = request.retryIntervalMs,
-        ).apply {
+        val messageRequest = request.providerInput().anthropic(request.preamble, messages).apply {
             initialContinuationBatchId = initialBatchId
             roundBudget = request.roundCompaction?.let { RoundContextBudget(it, messages) }
         }
@@ -255,4 +256,8 @@ object ModelProvider {
             client.chat(messageRequest, toolRuntime, request.cancel, request.appendMessageChannel, request.continuation)
         }
     }
+
+    private fun ModelProviderRequest.providerInput() = ProviderRequestInput(
+        model, additionalParams, toolDefinitions, streamed, maxTurns, maxRetries, retryIntervalMs,
+    )
 }

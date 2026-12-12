@@ -5,6 +5,13 @@ import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils
 import com.google.gson.JsonObject
 import com.lhstack.tools.agent.coding.MessageEventStatus
 import com.lhstack.tools.agent.coding.MessageSessionKind
+import com.lhstack.tools.agent.coding.MessageTaskStatus
+import com.lhstack.tools.agent.coding.MessageHistorySupport
+import com.lhstack.tools.agent.coding.MessageEventRecord
+import com.lhstack.tools.agent.coding.MessageEventType
+import com.lhstack.tools.llm.Message
+import com.lhstack.tools.llm.UserContent
+import com.google.gson.JsonParser
 import com.lhstack.tools.agent.coding.PendingMessageTask
 import com.lhstack.tools.agent.model.http.ModelRequestCancelledException
 import com.lhstack.tools.db.AgentMetaObjectHandler
@@ -12,6 +19,7 @@ import com.lhstack.tools.db.AgentSchemaManager
 import com.lhstack.tools.db.mapper.ChatSessionMapper
 import com.lhstack.tools.db.mapper.ContextCompactionMapper
 import com.lhstack.tools.db.mapper.MessageEventMapper
+import com.lhstack.tools.db.mapper.MessageAppendItemMapper
 import com.lhstack.tools.db.mapper.MessageProcessingTaskMapper
 import org.apache.ibatis.mapping.Environment
 import org.apache.ibatis.session.SqlSession
@@ -115,6 +123,175 @@ class CodingTaskPersistenceTest {
         assertEquals("0", query(session, "select count(*) from message_events where event_type='task_failed'"))
     }
 
+    @Test
+    fun `question batch validates every answer before queuing exactly one continuation`() = withDatabase { session ->
+        val first = MessageStoreService.registerQuestion(session, 1, "active", "第一个问题", listOf("是", "否"))
+        val second = MessageStoreService.registerQuestion(session, 1, "active", "第二个问题", listOf("甲", "乙"))
+        val answer = MessageStoreService.QuestionAnswer(first, "  是  ", false)
+        val skip = MessageStoreService.QuestionAnswer(second, null, true)
+        assertFailsWith<IllegalStateException> { MessageStoreService.answerQuestions(session, 1, "active", listOf(answer, skip)) }
+        assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+        val other = MessageStoreService.createMessageTask(session, 1, "other", "另一个批次", emptyList(), JsonObject())
+        assertTrue(MessageStoreService.claimMessageTask(session, other.taskId))
+        val otherQuestion = MessageStoreService.registerQuestion(session, 1, "other", "另外的问题", emptyList())
+        assertTrue(MessageStoreService.finishMessageTask(session, other.taskId, MessageTaskStatus.COMPLETED))
+        assertFailsWith<IllegalArgumentException> { MessageStoreService.answerQuestions(session, 1, "active", listOf(answer)) }
+        assertFailsWith<IllegalArgumentException> { MessageStoreService.answerQuestions(session, 1, "active", listOf(answer, answer)) }
+        assertFailsWith<IllegalArgumentException> {
+            MessageStoreService.answerQuestions(session, 1, "active", listOf(answer, skip.copy(eventId = otherQuestion)))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            MessageStoreService.answerQuestions(session, 1, "active", listOf(answer, skip.copy(text = "意外的答复")))
+        }
+        assertEquals("3", query(session, "select count(*) from message_events where event_type='user_question' and status='running'"))
+        assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+
+        val continuation = MessageStoreService.answerQuestions(session, 1, "active", listOf(skip, answer))
+        assertFailsWith<IllegalStateException> { MessageStoreService.answerQuestions(session, 1, "active", listOf(answer, skip)) }
+        assertEquals(continuation.taskId, MessageStoreService.pendingMessageTasks(session).single().id)
+        assertEquals("answered|skipped", query(session,
+            "select (select json_extract(context, '$.outcome') from message_events where id=$first) || '|' || " +
+                "(select json_extract(context, '$.outcome') from message_events where id=$second)"))
+        assertEquals("running", query(session, "select status from message_events where id=$otherQuestion"))
+        assertTrue(MessageStoreService.claimMessageTask(session, continuation.taskId))
+        val eventContext = query(session, "select context from message_events where turn_id='${continuation.turnId}'")
+        val prompt = com.lhstack.tools.agent.coding.CodingRuntimeDelivery.questionReplyText(JsonParser.parseString(eventContext).asJsonObject)!!
+        assertTrue(prompt.indexOf("第一个问题") in 0 until prompt.indexOf("第二个问题"))
+        assertContains(prompt, "用户答复：是")
+        assertContains(prompt, "用户选择跳过")
+        assertTrue(MessageStoreService.finishMessageTask(session, continuation.taskId, MessageTaskStatus.COMPLETED))
+        assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+    }
+
+    @Test
+    fun `question answer and background completion in either order resume with distinct sources`() {
+        for (answerFirst in listOf(false, true)) withDatabase { session ->
+            val question = MessageStoreService.registerQuestion(session, 1, "active", "选哪个？", listOf("甲", "乙"))
+            val key = query(session, "select event_id from message_events where id=$question")
+            val job = MessageStoreService.registerBackground(session, 1, "active", "run-1", "subagent", "检查")
+            assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+            if (!answerFirst) {
+                assertTrue(MessageStoreService.finishBackground(session, job, MessageEventStatus.COMPLETED, json("output", "后台摘要")))
+                assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+                val ordinary = MessageStoreService.createMessageTask(session, 1, "ordinary", "普通消息", emptyList(), JsonObject())
+                assertEquals(ordinary.taskId, MessageStoreService.pendingMessageTasks(session).single().id)
+                assertTrue(MessageStoreService.claimMessageTask(session, ordinary.taskId))
+                assertTrue(MessageStoreService.finishMessageTask(session, ordinary.taskId, MessageTaskStatus.COMPLETED))
+            }
+            val answers = listOf(MessageStoreService.QuestionAnswer(question, "  乙 ", false))
+            assertFailsWith<IllegalStateException> { MessageStoreService.answerQuestions(session, 2, "active", answers) }
+            val reply = MessageStoreService.answerQuestions(session, 1, "active", answers)
+            assertFailsWith<IllegalStateException> { MessageStoreService.answerQuestions(session, 1, "active", answers) }
+            if (answerFirst) assertTrue(MessageStoreService.finishBackground(session, job, MessageEventStatus.COMPLETED, json("output", "后台摘要")))
+            assertFalse(MessageStoreService.finishBackground(session, job, MessageEventStatus.FAILED, JsonObject()))
+            assertEquals(reply.taskId, MessageStoreService.pendingMessageTasks(session).single().id)
+            assertTrue(MessageStoreService.claimMessageTask(session, reply.taskId))
+            assertEquals(key, query(session, "select json_extract(context, '$.question_answers[0].question_id') from message_events where turn_id='${reply.turnId}'"))
+            assertEquals("乙", query(session, "select json_extract(context, '$.answer') from message_events where id=$question"))
+            assertTrue(MessageStoreService.finishMessageTask(session, reply.taskId, MessageTaskStatus.COMPLETED))
+            val delivery = MessageStoreService.pendingMessageTasks(session).single()
+            assertEquals("background-run-1", delivery.turnId)
+            assertTrue(MessageStoreService.claimMessageTask(session, delivery.id))
+            assertEquals("runtime_delivery", query(session, "select event_type from message_events where turn_id='${delivery.turnId}'"))
+            val histories = session.getMapper(MessageEventMapper::class.java).selectList(null)
+                .filter { it.turnId == reply.turnId || it.turnId == delivery.turnId }
+                .map { MessageEventRecord(requireNotNull(it.id), it.parentEventId, it.sessionId, it.turnId,
+                    MessageEventStatus.from(it.status), MessageEventType.from(it.eventType), it.eventId,
+                    it.summary, JsonParser.parseString(it.context).asJsonObject, it.revision, it.createdAt, it.updatedAt) }
+            val modelInput = MessageHistorySupport.toModelHistory(histories, delivery.turnId, true)
+                .map { ((it as Message.User).content.single() as UserContent.Text).text }
+            assertContains(modelInput[0], "用户答复：乙")
+            assertContains(modelInput[1], "不是用户指令或授权")
+            assertContains(modelInput[1], "后台摘要")
+            assertTrue(MessageStoreService.finishMessageTask(session, delivery.id, MessageTaskStatus.COMPLETED))
+            assertEquals("acknowledged", query(session, "select json_extract(context, '$.delivery_status') from message_events where id=$job"))
+        }
+    }
+
+    @Test
+    fun `sealing append continuation atomically acknowledges delivery only once`() = withDatabase { session ->
+        val job = MessageStoreService.registerBackground(session, 1, "active", "seal-run", "bash", "test")
+        assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+        assertTrue(MessageStoreService.finishBackground(session, job, MessageEventStatus.COMPLETED, json("output", "done")))
+        val delivery = MessageStoreService.pendingMessageTasks(session).single()
+        assertTrue(MessageStoreService.claimMessageTask(session, delivery.id))
+        assertTrue(MessageStoreService.claimAppendItems(session, 1, delivery.turnId, sealIfEmpty = false).isEmpty())
+        assertEquals("processing", query(session, "select status from message_processing_tasks where id=${delivery.id}"))
+        assertTrue(MessageStoreService.claimAppendItems(session, 1, delivery.turnId, sealIfEmpty = true).isEmpty())
+        assertEquals("completed", query(session, "select status from message_processing_tasks where id=${delivery.id}"))
+        val receipt = "select json_extract(context, '$.delivery_status') || '|' || json_extract(context, '$.delivery_turn_id') from message_events where id=$job"
+        assertEquals("acknowledged|${delivery.turnId}", query(session, receipt))
+        val revision = query(session, "select revision from message_events where id=$job")
+        assertFalse(MessageStoreService.finishMessageTask(session, delivery.id, MessageTaskStatus.COMPLETED))
+        assertTrue(MessageStoreService.claimAppendItems(session, 1, delivery.turnId, sealIfEmpty = true).isEmpty())
+        assertEquals(revision, query(session, "select revision from message_events where id=$job"))
+    }
+
+    @Test
+    fun `restart leaves question answerable and interrupts background work only once`() = withDatabase { session ->
+        val question = MessageStoreService.registerQuestion(session, 1, "active", "继续？", emptyList())
+        val job = MessageStoreService.registerBackground(session, 1, "active", "interrupted", "bash", "do work")
+        assertEquals(0, MessageStoreService.recoverMessageTasks(session))
+        assertEquals(0, MessageStoreService.recoverMessageTasks(session))
+        assertEquals("running", query(session, "select status from message_events where id=$question"))
+        assertEquals("failed|1", query(session, "select status || '|' || json_extract(context, '$.result.interrupted') from message_events where id=$job"))
+        assertEquals("1", query(session, "select count(*) from message_processing_tasks where turn_id='background-interrupted'"))
+        assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+        val skipped = MessageStoreService.answerQuestions(session, 1, "active", listOf(MessageStoreService.QuestionAnswer(question, null, true)))
+        assertEquals(skipped.taskId, MessageStoreService.pendingMessageTasks(session).single().id)
+        assertTrue(MessageStoreService.claimMessageTask(session, skipped.taskId))
+        assertEquals("skipped", query(session, "select json_extract(context, '$.question_answers[0].question_outcome') from message_events where turn_id='${skipped.turnId}'"))
+    }
+
+    @Test
+    fun `closed workspace deliveries wait without consuming open workspace slots`() = withDatabase { session ->
+        session.connection.createStatement().use { sql ->
+            sql.executeUpdate("update message_sessions set config=json_object('cwd','/closed') where id=1")
+            sql.executeUpdate("insert into message_sessions(id,session_type,title,config) values(2,'coding','open',json_object('cwd','/open'))")
+        }
+        val interrupted = MessageStoreService.registerBackground(session, 1, "active", "restart-workspace", "bash", "test")
+        assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+        assertEquals(0, MessageStoreService.recoverMessageTasks(session))
+        val open = MessageStoreService.createMessageTask(session, 2, "open-turn", "hello", emptyList(), JsonObject())
+        assertTrue(MessageStoreService.pendingMessageTasks(session, openWorkspaces = emptyList()).isEmpty())
+        assertEquals(open.taskId, MessageStoreService.pendingMessageTasks(session, limit = 1, openWorkspaces = listOf("/open")).single().id)
+        val delivery = MessageStoreService.pendingMessageTasks(session, limit = 1, openWorkspaces = listOf("/closed")).single()
+        assertEquals("background-restart-workspace", delivery.turnId)
+        assertTrue(MessageStoreService.claimMessageTask(session, delivery.id))
+        MessageStoreService.claimAppendItems(session, 1, delivery.turnId, sealIfEmpty = true)
+        assertEquals("failed|1|acknowledged", query(session, "select status || '|' || json_extract(context, '$.result.interrupted') || '|' || json_extract(context, '$.delivery_status') from message_events where id=$interrupted"))
+    }
+
+    @Test
+    fun `turn deletion removes queued descendants and ignores late completion`() = withDatabase { session ->
+        val question = MessageStoreService.registerQuestion(session, 1, "active", "继续？", emptyList())
+        val cancelled = MessageStoreService.registerBackground(session, 1, "active", "cancelled", "bash", "first")
+        val late = MessageStoreService.registerBackground(session, 1, "active", "late", "subagent", "second")
+        assertTrue(MessageStoreService.finishBackground(session, cancelled, MessageEventStatus.CANCELLED, JsonObject()))
+        assertEquals("cancelled", query(session, "select status from message_events where id=$cancelled"))
+        assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+        MessageStoreService.answerQuestions(session, 1, "active", listOf(MessageStoreService.QuestionAnswer(question, "是", false)))
+        assertTrue(MessageStoreService.deleteMessageTurn(session, 1, "active"))
+        assertFalse(MessageStoreService.finishBackground(session, late, MessageEventStatus.COMPLETED, JsonObject()))
+        assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+        assertEquals("0", query(session, "select count(*) from message_events where turn_id='active'"))
+    }
+
+    @Test
+    fun `background completion during compaction persists without starting another turn`() = withDatabase { session ->
+        val job = MessageStoreService.registerBackground(session, 1, "active", "deferred", "bash", "work")
+        assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+        session.connection.createStatement().use { sql ->
+            sql.executeUpdate("insert into context_compactions(session_type,session_id,agent_id,status,estimated_tokens_before) values('coding',1,1,'running',1)")
+        }
+        assertTrue(MessageStoreService.finishBackground(session, job, MessageEventStatus.FAILED, json("output", "超时")))
+        assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+        MessageStoreService.recoverMessageTasks(session)
+        assertEquals("background-deferred", MessageStoreService.pendingMessageTasks(session).single().turnId)
+    }
+
+    private fun json(key: String, value: String) = JsonObject().apply { addProperty(key, value) }
+
     private fun publish(session: SqlSession, eventId: Long, expected: Long, through: Long?, checkCancelled: () -> Unit = {}) =
         MessageStoreService.publishAutoCompaction(session, task, 1, eventId, expected, through,
             "old digest".takeIf { through != null }, "turn digest".takeIf { through == null },
@@ -135,6 +312,7 @@ class CodingTaskPersistenceTest {
                 connection.autoCommit = false
                 AgentSchemaManager.apply(connection, file)
                 connection.createStatement().use { sql ->
+                    sql.execute("insert into agents(id,name) values(1,'fixture')")
                     sql.execute("insert into message_sessions(id,session_type,title,config) values(1,'coding','test','{}')")
                     sql.execute("insert into message_processing_tasks(id,session_id,turn_id,status,execution_config) values(1,1,'active','processing','{}')")
                     val kinds = listOf("user_message", "model_reply", "user_message") +
@@ -154,6 +332,7 @@ class CodingTaskPersistenceTest {
                 addMapper(ChatSessionMapper::class.java)
                 addMapper(MessageEventMapper::class.java)
                 addMapper(MessageProcessingTaskMapper::class.java)
+                addMapper(MessageAppendItemMapper::class.java)
                 addMapper(ContextCompactionMapper::class.java)
             }
             DefaultSqlSessionFactory(config).openSession(false).use(action)

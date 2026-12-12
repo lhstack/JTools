@@ -109,9 +109,9 @@ pnpm --dir plugin/agent-web build
 
 `tests/resource-ui.mjs` 使用隔离的 JCEF bridge 数据验证页面 scope、CRUD 参数和继承选择，不接触真实数据库或项目文件。调用者需提供已安装的 playwright-core（通过 JTOOLS_BROWSER_MODULE_BASE 指向其 package.json 所在父项目），以及 BROWSER_EXECUTABLE。可选 VISUAL_ARTIFACTS 保存截图。
 
-### 本地打包限制
+### 本地打包
 
-当前 buildPlugin 的 ProGuard 发布规则包含旧机器 Gradle 缓存绝对路径。使用完整 JDK 后仍因该路径不存在而失败；本次未改发布脚本，不能将旧的 proguarded JAR/ZIP 作为本次产物。源码编译、instrumented JAR 和前端资源构建可独立验证。
+`:jtools:buildPlugin` 保留 IntelliJ Platform 的字节码 instrumentation，并直接使用 Gradle 生成的 instrumented JAR；插件打包流程不运行 ProGuard，也不生成 mapping 文件。ZIP 完整性校验会比对插件 JAR 与 instrumented JAR，SDK JAR 继续使用 `composedJar`，JSVG 继续重定位到插件命名空间。
 
 
 ### 多模态超时

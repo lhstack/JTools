@@ -45,14 +45,16 @@ object CompactionTranscriptSupport {
 - 不要输出 <read-files> 或 <modified-files>，运行时会单独追加。
 - 只输出摘要正文。"""
 
-    fun prompt(events: List<MessageEventRecord>): String {
-        val transcript = transcript(events)
-        val checkpoint = fileCheckpoint(events)
-        return if (checkpoint.isEmpty()) {
-            "$COMPACTION_PROMPT\n\n<conversation>\n$transcript\n</conversation>"
-        } else {
-            "$COMPACTION_PROMPT\n\n<conversation>\n$transcript\n</conversation>\n\n$checkpoint"
-        }
+    fun prompt(events: List<MessageEventRecord>, previous: String? = null): String =
+        summaryPrompt(previous.orEmpty(), events.mapNotNull(::transcriptLine), fileCheckpoint(events))
+
+    internal fun summaryPrompt(previous: String, lines: List<String>, checkpoint: String): String = buildString {
+        append(COMPACTION_PROMPT)
+        append("\n把已有摘要与新增记录合并，不重复、不丢失仍有效的约束和进度。\n\n<conversation>\n")
+        if (previous.isNotBlank()) appendLine("已有摘要：\n$previous")
+        lines.forEach { appendLine(it) }
+        append("</conversation>")
+        if (checkpoint.isNotBlank()) append("\n\n$checkpoint")
     }
 
     fun persistSummary(summary: String, events: List<MessageEventRecord>): String {
@@ -66,7 +68,7 @@ object CompactionTranscriptSupport {
     }
 
     /** 滚动摘要沿用前次检查点；同一路径优先使用本次确定的进度。 */
-    fun mergeAutomaticSummary(summary: String, previous: String, checkpoint: String): String {
+    fun mergeSummary(summary: String, previous: String, checkpoint: String): String {
         val cleaned = stripFileCheckpoint(summary.trim())
         require(cleaned.isNotBlank()) { "上下文压缩 Agent 未返回有效摘要" }
         fun section(source: String, tag: String): List<String> =
@@ -90,7 +92,8 @@ object CompactionTranscriptSupport {
         val payload = context.get("message")?.takeIf { it.isJsonObject }?.asJsonObject ?: context
         return when (event.eventType) {
             MessageEventType.USER_MESSAGE, MessageEventType.APPEND_MESSAGE ->
-                text(payload, listOf("content", "text"))?.let { "用户：$it" }
+                CodingRuntimeDelivery.questionReplyText(payload) ?: text(payload, listOf("content", "text"))?.let { "用户：$it" }
+            MessageEventType.RUNTIME_DELIVERY -> CodingRuntimeDelivery.text(context)
             MessageEventType.MODEL_REPLY ->
                 text(payload, listOf("response", "content", "text"))?.let { "助手：$it" }
             MessageEventType.TOOL_CALL -> toolLine(context)

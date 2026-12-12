@@ -16,14 +16,13 @@ interface MessageEventMapper : BaseMapper<MessageEventEntity> {
         """
         with
         normal_events as (
-            select e.id, e.turn_id,
-                   cast(coalesce(json_extract(e.context, '$.estimated_tokens'), 0) as integer) as tokens
+            select e.id, e.turn_id
             from message_events e
             where e.session_id=#{sessionId}
               and e.id > coalesce((select json_extract(config, '$.coding_compacted_through_event_id') from message_sessions where id=#{sessionId}), 0)
-              and e.turn_id<>#{currentTurnId}
+              and (#{currentTurnId,jdbcType=VARCHAR} is null or e.turn_id<>#{currentTurnId,jdbcType=VARCHAR})
               and e.parent_event_id is null
-              and e.event_type in ('user_message','append_message','model_reply')
+              and e.event_type in ('user_message','append_message','model_reply','runtime_delivery')
               and (
                   e.status in ('completed','failed','cancelled')
                   or (
@@ -39,15 +38,11 @@ interface MessageEventMapper : BaseMapper<MessageEventEntity> {
               )
         ),
         tool_pairs as (
-            select c.id as call_id,
-                   c.id as result_id,
-                   c.turn_id,
-                   cast(coalesce(json_extract(c.context, '$.estimated_tokens'), 0) as integer) as tokens,
-                   c.id as order_id
+            select c.id as order_id, c.turn_id
             from message_events c
             where c.session_id=#{sessionId}
               and c.id > coalesce((select json_extract(config, '$.coding_compacted_through_event_id') from message_sessions where id=#{sessionId}), 0)
-              and c.turn_id<>#{currentTurnId}
+              and (#{currentTurnId,jdbcType=VARCHAR} is null or c.turn_id<>#{currentTurnId,jdbcType=VARCHAR})
               and c.event_type='tool_call'
               and json_type(c.context, '$.arguments') = 'object'
               and coalesce(json_type(c.context, '$.raw_arguments'), 'null') = 'null'
@@ -56,19 +51,19 @@ interface MessageEventMapper : BaseMapper<MessageEventEntity> {
               and coalesce(json_extract(c.context, '$.extra.type'), '') <> 'subagent'
         ),
         retained_tools as (
-            select call_id, result_id, turn_id, tokens, order_id
+            select turn_id, order_id
             from (
-                select call_id, result_id, turn_id, tokens, order_id,
+                select turn_id, order_id,
                        row_number() over (order by order_id desc) as rank
                 from tool_pairs
             )
             where #{toolRetention} is null or rank<=#{toolRetention}
         ),
         layer1 as (
-            select n.id as first_id, n.id as last_id, n.turn_id, n.tokens, n.id as order_id
+            select n.turn_id, n.id as order_id
             from normal_events n
             union all
-            select r.call_id, r.result_id, r.turn_id, r.tokens, r.order_id
+            select r.turn_id, r.order_id
             from retained_tools r
         ),
         layer1_turns as (
@@ -84,62 +79,21 @@ interface MessageEventMapper : BaseMapper<MessageEventEntity> {
                 from layer1_turns
             )
             where #{maxRounds} is null or rank<=#{maxRounds}
-        ),
-        layer2 as (
-            select l.first_id, l.last_id, l.tokens
-            from layer1 l
-            join retained_turns t on t.turn_id=l.turn_id
-        ),
-        budgeted_units as (
-            select first_id, last_id,
-                   sum(tokens) over (
-                       order by last_id desc
-                       rows between unbounded preceding and current row
-                   ) as used_tokens
-            from layer2
-        ),
-        selected_ids as (
-            select first_id as id from budgeted_units where used_tokens<=#{budget}
-            union
-            select last_id as id from budgeted_units where used_tokens<=#{budget}
         )
         select e.id,e.parent_event_id,e.session_id,e.turn_id,e.status,e.event_type,
                e.event_id,e.summary,e.context,e.revision,e.created_at,e.updated_at
-        from message_events e
-        join selected_ids s on s.id=e.id
+        from layer1 l
+        join retained_turns t on t.turn_id=l.turn_id
+        join message_events e on e.id=l.order_id
         order by e.id
         """
     )
     fun selectContextHistoryEvents(
         @Param("sessionId") sessionId: Long,
-        @Param("currentTurnId") currentTurnId: String,
+        @Param("currentTurnId") currentTurnId: String?,
         @Param("maxRounds") maxRounds: Long?,
         @Param("toolRetention") toolRetention: Long?,
-        @Param("budget") budget: Long,
     ): List<MessageEventEntity>
-
-    @Select(
-        """
-        select coalesce(sum(cast(coalesce(json_extract(context, '$.estimated_tokens'), 0) as integer)), 0)
-        from message_events
-        where session_id=#{sessionId}
-          and ifnull(parent_event_id, 0) = 0
-          and id > coalesce((select json_extract(config, '$.coding_compacted_through_event_id') from message_sessions where id=#{sessionId}), 0)
-          and (
-                event_type in ('user_message','append_message','model_reply')
-                or event_type='tool_call'
-              )
-          and (
-                event_type<>'tool_call'
-                or (
-                    coalesce(json_extract(context, '$.extra.type'), '') <> 'subagent'
-                    and json_type(context, '$.arguments') = 'object'
-                    and coalesce(json_type(context, '$.raw_arguments'), 'null') = 'null'
-                )
-              )
-        """
-    )
-    fun selectRemainingHistoryTokens(@Param("sessionId") sessionId: Long): Long
 }
 
 interface MessageProcessingTaskMapper : BaseMapper<MessageProcessingTaskEntity>

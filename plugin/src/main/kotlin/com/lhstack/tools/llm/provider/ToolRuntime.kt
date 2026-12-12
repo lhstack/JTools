@@ -74,7 +74,16 @@ class ToolRuntime(
 
     private fun callTools(calls: List<ProviderToolCall>): ToolExecutionBatch {
         recordToolCalls(calls)
-        val outputs = executeToolCallsConcurrently(calls)
+        val exclusive = calls.indexOfFirst { call ->
+            val index = definitions.indexOfFirst { it.name == call.name }
+            tools.getOrNull(index)?.exclusiveInBatch == true
+        }
+        val outputs = if (exclusive < 0) executeToolCallsConcurrently(calls) else {
+            val result = executeToolCallsConcurrently(listOf(calls[exclusive])).single()
+            calls.indices.map { index ->
+                if (index == exclusive) result else failure("未执行：`${calls[exclusive].name}` 必须独占工具批次")
+            }
+        }
         recordToolResults(calls, outputs)
         val toolMessage = Message.User(calls.zip(outputs).map { (call, output) ->
             UserContent.ToolResult(ToolResult(
@@ -96,6 +105,7 @@ class ToolRuntime(
                 listOf(toolMessage) +
                     if (resources.isEmpty()) emptyList() else listOf(Message.User(resources)),
             historyMessages = listOf(toolMessage),
+            pauseTurn = outputs.any { it.pauseTurn },
         )
     }
 

@@ -90,7 +90,7 @@ internal class CodingAutoCompaction(
             checkCancelled()
             check(++passes <= MAX_PASSES) { "压缩 Agent 无法在 $MAX_PASSES 次摘要内处理待压缩历史" }
             val chunk = mutableListOf<String>()
-            var chars = summaryPrompt(memory, emptyList(), checkpoint).length
+            var chars = CompactionTranscriptSupport.summaryPrompt(memory, emptyList(), checkpoint).length
             while (offset < lines.size) {
                 val next = lines[offset]
                 if (!budget.fits(chars + next.length + 1)) break
@@ -100,11 +100,11 @@ internal class CodingAutoCompaction(
             }
             require(chunk.isNotEmpty()) { "压缩 Agent 上下文不足，无法容纳下一条待摘要记录" }
             val output = ContextCompactionService.executeSummary(
-                model, agentId, cwd, task.turnId, summaryPrompt(memory, chunk, checkpoint), automatic = true, cancel = cancel,
+                model, agentId, cwd, task.turnId, CompactionTranscriptSupport.summaryPrompt(memory, chunk, checkpoint), automatic = true, cancel = cancel,
             )
             checkCancelled()
             require(output.response.isNotBlank()) { "上下文压缩 Agent 未返回摘要" }
-            memory = CompactionTranscriptSupport.mergeAutomaticSummary(output.response, memory, checkpoint)
+            memory = CompactionTranscriptSupport.mergeSummary(output.response, memory, checkpoint)
             lastOutput = output
         }
         return memory
@@ -160,15 +160,6 @@ internal class CodingAutoCompaction(
 
     companion object {
         private const val MAX_PASSES = 8
-
-        private fun summaryPrompt(previous: String, lines: List<String>, checkpoint: String): String = buildString {
-            append(CompactionTranscriptSupport.COMPACTION_PROMPT)
-            append("\n把已有摘要与新增记录合并，不重复、不丢失仍有效的约束和进度。\n\n<conversation>\n")
-            if (previous.isNotBlank()) appendLine("已有摘要：\n$previous")
-            lines.forEach { appendLine(it) }
-            append("</conversation>")
-            if (checkpoint.isNotBlank()) append("\n\n$checkpoint")
-        }
 
         private fun excerpt(text: String, limit: Int): String =
             if (text.length <= limit) text else text.take(limit / 2) + "\n…（省略中间内容）…\n" + text.takeLast(limit / 2)

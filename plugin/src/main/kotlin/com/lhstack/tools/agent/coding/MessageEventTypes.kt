@@ -36,7 +36,10 @@ enum class MessageEventType(val value: String) {
     APPEND_MESSAGE("append_message"),
     COMPACTION_NOTICE("compaction_notice"),
     AUTO_COMPACTION("auto_compaction"),
-    SUBAGENT("subagent");
+    SUBAGENT("subagent"),
+    USER_QUESTION("user_question"),
+    BACKGROUND_TASK("background_task"),
+    RUNTIME_DELIVERY("runtime_delivery");
 
     companion object {
         fun from(value: String): MessageEventType = entries.firstOrNull { it.value == value }

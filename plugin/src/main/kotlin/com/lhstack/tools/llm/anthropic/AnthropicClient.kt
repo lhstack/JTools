@@ -461,6 +461,7 @@ class AnthropicClient(private val params: AnthropicClientParams) {
             total.historyMessages.add(claimed.historyMessage)
             awaitingDelivery.add(claimed.batchId)
         }
+        if (toolBatch.pauseTurn) return LoopResult(false, nextRounds)
         return LoopResult(true, nextRounds)
     }
 

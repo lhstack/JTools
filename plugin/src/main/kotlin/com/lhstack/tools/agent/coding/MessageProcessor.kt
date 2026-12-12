@@ -9,6 +9,9 @@ import com.lhstack.tools.agent.model.log.FirstTokenTrace
 import com.lhstack.tools.agent.model.params.ModelResolver
 import com.lhstack.tools.concurrent.AgentExecutors
 import com.lhstack.tools.db.service.CatalogService
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.project.ProjectManager
+import com.lhstack.tools.db.service.ChatSessionRecord
 import com.lhstack.tools.db.service.ChatSessionService
 import com.lhstack.tools.db.service.CodingEnvironmentService
 import com.lhstack.tools.db.service.MessageStoreService
@@ -18,10 +21,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
-enum class MessageTaskCancelTarget { TOOL_BATCH, MODEL }
+enum class MessageTaskCancelTarget { TOOL_BATCH, MODEL, RUNTIME }
 
 private data class ActiveMessageTask(
     val sessionId: Long,
+    val turnId: String,
     val model: ModelCancel,
     val toolSlot: java.util.concurrent.atomic.AtomicReference<ModelCancel>,
     val modelCancelRequested: AtomicBoolean,
@@ -58,7 +62,6 @@ object MessageProcessor {
     fun start() {
         if (!started.compareAndSet(false, true)) return
         recover()
-        scan()
     }
 
     fun recover() {
@@ -67,6 +70,10 @@ object MessageProcessor {
     }
 
     fun triggerScan() = scan()
+
+    fun workspaceOpened() {
+        if (started.get()) AgentExecutors.shared.execute { scan() }
+    }
 
     fun enqueue(
         sessionId: Long,
@@ -156,9 +163,29 @@ object MessageProcessor {
         return updated
     }
 
+    fun answerQuestions(sessionId: Long, turnId: String, answers: List<MessageStoreService.QuestionAnswer>) {
+        val created = MessageStoreService.answerQuestions(sessionId, turnId, answers)
+        answers.forEach { notifyMessageEvent(it.eventId) }
+        notifyQueuedTask(sessionId, created.taskId)
+        triggerScan()
+    }
+
+    internal fun notifyQueuedTask(sessionId: Long, taskId: Long) {
+        val task = MessageStoreService.sessionTasks(sessionId).firstOrNull { it.id == taskId } ?: return
+        broadcast(MessageStoreService.sessionTaskJson(task).apply { addProperty("type", "message_task") })
+    }
+
+    fun cancelBackground(sessionId: Long, eventId: Long): Boolean = CodingBackgroundTasks.cancel(sessionId, eventId)
+
+    fun clearSession(sessionId: Long) {
+        CodingBackgroundTasks.invalidate(sessionId) { MessageStoreService.clearSession(sessionId) }
+        activeTasks.values.filter { it.sessionId == sessionId }.forEach(::stopActiveTurn)
+    }
+
     fun deleteTurn(sessionId: Long, turnId: String): Boolean {
-        cancelActiveTaskForTurn(sessionId, turnId)
-        val deleted = MessageStoreService.deleteMessageTurn(sessionId, turnId)
+        var deleted = false
+        CodingBackgroundTasks.invalidate(sessionId, turnId) { deleted = MessageStoreService.deleteMessageTurn(sessionId, turnId) }
+        activeTasks.values.firstOrNull { it.sessionId == sessionId && it.turnId == turnId }?.let(::stopActiveTurn)
         if (deleted) {
             broadcast(JsonObject().apply {
                 addProperty("type", "message_task")
@@ -170,14 +197,28 @@ object MessageProcessor {
         return deleted
     }
 
-    private fun cancelActiveTaskForTurn(sessionId: Long, turnId: String) {
-        val entry = activeTasks.entries.firstOrNull { it.value.sessionId == sessionId } ?: return
-        cancelActiveTask(sessionId, entry.key)
+    private fun stopActiveTurn(active: ActiveMessageTask) {
+        active.modelCancelRequested.set(true)
+        active.model.cancel()
+        active.toolSlot.get()?.cancel()
     }
 
     fun cancelActiveTaskForSession(sessionId: Long): MessageTaskCancelTarget? {
-        val entry = activeTasks.entries.firstOrNull { it.value.sessionId == sessionId } ?: return null
-        return cancelActiveTask(sessionId, entry.key)
+        val questions = MessageStoreService.cancelQuestions(sessionId)
+        questions.forEach(::notifyMessageEvent)
+        val background = CodingBackgroundTasks.cancelForSession(sessionId)
+        val active = activeTasks.values.firstOrNull { it.sessionId == sessionId }
+        if (active != null) {
+            stopActiveTurn(active)
+            MessageStoreService.cancelQuestions(sessionId).forEach(::notifyMessageEvent)
+            CodingBackgroundTasks.cancelForSession(sessionId)
+        }
+        if (questions.isNotEmpty()) triggerScan()
+        return when {
+            active != null -> MessageTaskCancelTarget.MODEL
+            questions.isNotEmpty() || background -> MessageTaskCancelTarget.RUNTIME
+            else -> null
+        }
     }
 
     fun cancelActiveTask(sessionId: Long, taskId: Long): MessageTaskCancelTarget? {
@@ -194,7 +235,12 @@ object MessageProcessor {
     }
 
     private fun scan() {
-        MessageStoreService.pendingMessageTasks(5).forEach { task ->
+        val workspaces = ProjectManager.getInstance().openProjects.asSequence()
+            .filterNot { it.isDisposed }
+            .mapNotNull { it.basePath }
+            .map(CodingSessionSupport::canonicalizePath)
+            .toSet()
+        MessageStoreService.pendingMessageTasks(5, workspaces).forEach { task ->
             if (!scheduledTasks.add(task.id)) return@forEach
             AgentExecutors.shared.execute {
                 try {
@@ -210,18 +256,25 @@ object MessageProcessor {
     }
 
     private fun processTask(task: PendingMessageTask) {
+        val session = ChatSessionService.sessionById(task.sessionId) ?: return
+        // 项目可能在任务被选中后关闭；未领取任务仍留在原队列等待重新打开。
+        val project = CodingRuntimeSupport.projectForWorkspace(session.cwd)?.takeUnless { it.isDisposed } ?: return
         val active = ActiveMessageTask(
             sessionId = task.sessionId,
+            turnId = task.turnId,
             model = ModelCancel(),
             toolSlot = java.util.concurrent.atomic.AtomicReference(null),
             modelCancelRequested = AtomicBoolean(false),
         )
         activeTasks[task.id] = active
         try {
-            processCodingTask(task, active)
+            processCodingTask(task, active, session, project)
             if (active.modelCancelRequested.get()) {
-                if (discardTurnWithoutModelOutput(task)) return
-                if (!finishTaskIfProcessing(task, MessageTaskStatus.CANCELLED, "模型回复已取消")) return
+                MessageStoreService.cancelQuestions(task.sessionId, task.turnId).forEach(::notifyMessageEvent)
+                if (!finishTaskIfProcessing(task, MessageTaskStatus.CANCELLED, "模型回复已取消")) {
+                    broadcastTerminalTask(task)
+                    return
+                }
                 val recorder = UnifiedMessageEventRecorder(task.sessionId, broadcaster = ::broadcast)
                 recorder.recordCancellation(task.turnId)
                 broadcastTask(task, MessageTaskStatus.CANCELLED)
@@ -233,32 +286,20 @@ object MessageProcessor {
         }
     }
 
-    private fun processCodingTask(task: PendingMessageTask, active: ActiveMessageTask) {
+    private fun processCodingTask(task: PendingMessageTask, active: ActiveMessageTask, session: ChatSessionRecord, ideProject: Project) {
         if (task.resumed) {
             broadcastTask(task, MessageTaskStatus.PROCESSING)
         } else {
             val claimed = MessageStoreService.claimMessageTask(task.id)
             if (!claimed) {
-                val current = MessageStoreService.messageTaskStatus(task.sessionId, task.id)
-                if (active.modelCancelRequested.get() || current == null || current?.isTerminal() == true) return
-                throw IllegalStateException("消息任务 `${task.id}` 无法从 pending 转为 processing")
+                return // 任务可能已删除，或被同会话任务/压缩/提问暂时阻塞。
             }
             broadcastTask(task, MessageTaskStatus.PROCESSING)
             broadcastClaimedUserEvent(task)
         }
-        val session = ChatSessionService.sessionById(task.sessionId)
-            ?: throw IllegalStateException("Coding 会话 `${task.sessionId}` 不存在")
         val firstTokenTrace = FirstTokenTrace(task.sessionId, task.id, task.turnId)
         firstTokenTrace.mark("task_started")
-        val provider = CatalogService.providerById(session.providerId)
-            ?: throw IllegalStateException("供应商 `${session.providerId}` 不存在")
-        val snapshot = CodingSessionSupport.applyReasoningOverride(
-            session.modelSnapshot,
-            session.reasoningLevel,
-            session.reasoningConfig,
-            provider.kind,
-        )
-        val model = ModelResolver.resolveFromSnapshot(provider, snapshot)
+        val model = CodingContextEstimate.resolveModel(session)
         val environment = CodingEnvironmentService.requireEnabled(session.codingEnvironmentId)
         val attachments = MessageStoreService.listAttachmentsByIds(task.sessionId, task.attachments)
         require(attachments.size == task.attachments.size) { "Coding 消息包含无效附件" }
@@ -267,26 +308,25 @@ object MessageProcessor {
         val compactionAgent = contextWindow?.let {
             CodingEnvironmentService.compactionAgentId(environment.config) ?: ContextCompactionService.compactionAgentId()
         }
-        val historyEvents = MessageStoreService.assembledHistoryEvents(
-            sessionId = task.sessionId,
-            currentTurnId = task.turnId,
-            // 自动压缩接管预算限制；查询仍执行历史轮数和工具保留规则。
-            contextWindow = model.params.contextWindow.takeIf { compactionAgent == null },
-            outputTokens = com.lhstack.tools.agent.model.params.ModelParams.runtimeOutputTokens(model),
-        )
+        val historyEvents = MessageStoreService.assembledHistoryEvents(task.sessionId, task.turnId)
         firstTokenTrace.mark("history_loaded")
-        val promptMessage = if (task.resumed) {
-            Message.user(MessageEventSupport.RESUMED_PROMPT)
-        } else {
-            CodingAttachmentPrompt.currentUserMessage(
+        val promptMessage = when {
+            task.resumed -> Message.user(MessageEventSupport.RESUMED_PROMPT)
+            task.executionConfig.has("_background_result") -> Message.user(CodingRuntimeDelivery.text(task.executionConfig.getAsJsonObject("_background_result")))
+            task.executionConfig.has("_question_answers") -> Message.user(CodingRuntimeDelivery.questionBatchText(task.executionConfig.getAsJsonArray("_question_answers")))
+            task.executionConfig.has("_question_id") -> Message.user(CodingRuntimeDelivery.questionText(JsonObject().apply {
+                add("question_id", task.executionConfig.get("_question_id"))
+                add("question_outcome", task.executionConfig.get("_question_outcome"))
+                add("question", task.executionConfig.get("_question_text"))
+                addProperty("content", task.content)
+            }))
+            else -> CodingAttachmentPrompt.currentUserMessage(
                 content = task.content,
                 attachments = attachments,
                 modalities = model.params.modalities,
             )
         }
         val promptId = task.executionConfig.get("prompt_id")?.takeIf { it.isJsonPrimitive }?.asLong ?: session.promptId
-        val ideProject = CodingRuntimeSupport.projectForWorkspace(session.cwd)
-            ?: throw IllegalStateException("当前会话工作区 `${session.cwd}` 未对应已打开的 IDE 项目")
         firstTokenTrace.mark("runtime_binding_resolved")
         val runtime = CodingRuntimeSupport.assemble(
             model = model,
@@ -294,7 +334,6 @@ object MessageProcessor {
             sessionId = task.sessionId,
             cwd = session.cwd,
             promptId = promptId,
-            compactionSummary = if (compactionAgent == null) previousSummary else null,
             cancel = ModelCancel(active.toolSlot),
             project = ideProject,
             turnId = task.turnId,
@@ -302,18 +341,21 @@ object MessageProcessor {
             broadcaster = ::broadcast,
         )
         firstTokenTrace.mark("runtime_assembled")
-        val history = MessageHistorySupport.toModelHistory(historyEvents, task.turnId, includeCurrentTurn = false)
+        val preamble = CompactionTranscriptSupport.appendSummary(runtime.preamble, previousSummary)
         val resumedMessages = if (task.resumed) {
             val events = MessageStoreService.messageEventsForTurn(task.sessionId, task.turnId, true)
             // 当前轮恢复内容是本轮消息，不能误当成历史从重建请求中移除。
             MessageHistorySupport.toModelHistory(events, task.turnId, includeCurrentTurn = true) +
                 ResourceReplaySupport.restore(events, runtime.tools)
         } else emptyList()
+        val contextEstimate = CodingContextEstimate(model, runtime)
+        val history = contextEstimate.history(historyEvents, preamble, resumedMessages + promptMessage,
+            trimToWindow = compactionAgent == null)
         val roundCompaction = if (compactionAgent != null) {
             CodingAutoCompaction(
                 task, session.cwd, compactionAgent, active.model, previousSummary,
                 session.config.get("coding_compacted_through_event_id")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L,
-            ).policy(contextWindow, MessageStoreService.historyTokenRatio(task.sessionId), runtime.preamble, history.size)
+            ).policy(contextWindow, contextEstimate.ratio, runtime.preamble, history.size)
         } else null
         val recorder = UnifiedMessageEventRecorder(
             sessionId = task.sessionId,
@@ -325,7 +367,7 @@ object MessageProcessor {
         val result = ModelRuntime.execute(
             model = model,
             agentMaxTurns = model.params.executionParams.maxToolCallRounds,
-            preamble = if (roundCompaction == null) runtime.preamble else CompactionTranscriptSupport.appendSummary(runtime.preamble, previousSummary),
+            preamble = preamble,
             promptMessage = promptMessage,
             history = history + resumedMessages,
             tools = runtime.tools,
@@ -349,11 +391,15 @@ object MessageProcessor {
         if (active.modelCancelRequested.get()) return
         result.value.get("usage")?.let { recorder.recordTurnUsage(task.turnId, com.lhstack.tools.llm.Usage.withoutAttribution(it)) }
         recorder.completeTurn(task.turnId)
-        finishTaskIfProcessing(task, MessageTaskStatus.COMPLETED, null)
-        broadcastTask(task, MessageTaskStatus.COMPLETED)
+        val completed = finishTaskIfProcessing(task, MessageTaskStatus.COMPLETED, null) ||
+            MessageStoreService.messageTaskStatus(task.sessionId, task.id) == MessageTaskStatus.COMPLETED
+        if (completed) broadcastTask(task, MessageTaskStatus.COMPLETED)
+        // 续接入口可能已在同一事务中完成任务并写入回执，此处仍需刷新原任务卡片。
+        MessageStoreService.backgroundEventIdForDelivery(task.sessionId, task.turnId)?.let(::notifyMessageEvent)
     }
 
     private fun discardTurnWithoutModelOutput(task: PendingMessageTask): Boolean {
+        if (task.executionConfig.has("_background_result") || task.executionConfig.has("_question_answers") || task.executionConfig.has("_question_id")) return false
         if (MessageStoreService.turnHasModelOutput(task.sessionId, task.turnId)) return false
         MessageStoreService.deleteMessageTurn(task.sessionId, task.turnId)
         broadcastTask(task, MessageTaskStatus.CANCELLED, deleted = true)
@@ -361,11 +407,17 @@ object MessageProcessor {
     }
 
     private fun handleTaskCancellation(task: PendingMessageTask) {
-        val current = MessageStoreService.messageTaskStatus(task.sessionId, task.id)
-        if (current == null || current.isTerminal()) return
+        val current = MessageStoreService.messageTaskStatus(task.sessionId, task.id) ?: return
+        if (current.isTerminal()) {
+            broadcastTerminalTask(task)
+            return
+        }
         if (current != MessageTaskStatus.PROCESSING) return
-        if (discardTurnWithoutModelOutput(task)) return
-        if (!finishTaskIfProcessing(task, MessageTaskStatus.CANCELLED, "模型回复已取消")) return
+        MessageStoreService.cancelQuestions(task.sessionId, task.turnId).forEach(::notifyMessageEvent)
+        if (!finishTaskIfProcessing(task, MessageTaskStatus.CANCELLED, "模型回复已取消")) {
+            broadcastTerminalTask(task)
+            return
+        }
         val recorder = UnifiedMessageEventRecorder(task.sessionId, broadcaster = ::broadcast)
         recorder.recordCancellation(task.turnId)
         broadcastTask(task, MessageTaskStatus.CANCELLED)
@@ -382,10 +434,22 @@ object MessageProcessor {
 
     private fun handleTaskFailure(task: PendingMessageTask, error: Throwable) {
         val message = error.message?.takeIf { it.isNotBlank() } ?: error.toString()
-        val eventId = MessageStoreService.failMessageTask(task, message) ?: return
+        val eventId = MessageStoreService.failMessageTask(task, message)
+        if (eventId == null) {
+            broadcastTerminalTask(task)
+            return
+        }
         notifyMessageEvent(eventId)
         broadcastTask(task, MessageTaskStatus.FAILED)
         notifySessionUsage(task.sessionId)
+    }
+
+    private fun broadcastTerminalTask(task: PendingMessageTask): Boolean {
+        val status = MessageStoreService.messageTaskStatus(task.sessionId, task.id) ?: return false
+        if (!status.isTerminal()) return false
+        broadcastTask(task, status)
+        MessageStoreService.backgroundEventIdForDelivery(task.sessionId, task.turnId)?.let(::notifyMessageEvent)
+        return true
     }
 
     private fun finishTaskIfProcessing(task: PendingMessageTask, status: MessageTaskStatus, error: String?): Boolean {
@@ -393,7 +457,7 @@ object MessageProcessor {
             MessageStoreService.finishMessageTask(task.id, status, error)
         } catch (finishError: Throwable) {
             val current = MessageStoreService.messageTaskStatus(task.sessionId, task.id)
-            if (current?.isTerminal() == true) false else throw finishError
+            if (current == null || current.isTerminal()) false else throw finishError
         }
     }
 

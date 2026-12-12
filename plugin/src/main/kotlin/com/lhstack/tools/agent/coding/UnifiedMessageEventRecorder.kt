@@ -84,8 +84,9 @@ class UnifiedMessageEventRecorder(
             title: String,
             task: String,
             broadcaster: (JsonObject) -> Unit,
+            backgroundEventId: Long? = null,
         ): UnifiedMessageEventRecorder {
-            val parentEventId = MessageStoreService.upsertMessageEvent(
+            val parentEventId = MessageStoreService.startSubagentEvent(
                 NewMessageEvent(
                     parentEventId = null,
                     sessionId = sessionId,
@@ -100,8 +101,10 @@ class UnifiedMessageEventRecorder(
                         addProperty("title", title)
                         addProperty("task", task)
                         addProperty("run_id", runId)
+                        backgroundEventId?.let { addProperty("background_event_id", it) }
                     },
                 ),
+                backgroundEventId,
             )
             val recorder = UnifiedMessageEventRecorder(sessionId, parentEventId, broadcaster)
             recorder.broadcastEventId(parentEventId)
@@ -109,26 +112,9 @@ class UnifiedMessageEventRecorder(
         }
     }
 
-    fun finishSubagentEvent(turnId: String, status: MessageEventStatus, result: JsonObject, error: String? = null) {
-        val parentId = parentEventId ?: throw IllegalStateException("SubAgent 事件缺少父记录")
-        val existing = MessageStoreService.messageEvent(parentId, true)
-            ?: throw IllegalStateException("SubAgent 事件不存在")
-        val context = existing.context?.deepCopy() ?: JsonObject()
-        context.add("result", result)
-        if (error != null) context.addProperty("error", error)
-        MessageStoreService.upsertMessageEvent(
-            NewMessageEvent(
-                parentEventId = null,
-                sessionId = sessionId,
-                turnId = turnId,
-                status = status,
-                eventType = MessageEventType.SUBAGENT,
-                eventId = existing.eventId,
-                summary = existing.summary,
-                context = context,
-            ),
-        )
-        broadcastEventId(parentId)
+    fun finishSubagentEvent(status: MessageEventStatus, result: JsonObject, error: String? = null) {
+        val parentId = requireNotNull(parentEventId)
+        if (MessageStoreService.updateSubagentResult(parentId, status, result, error)) broadcastEventId(parentId)
     }
 
     fun completeTurn(turnId: String) {
@@ -167,7 +153,7 @@ class UnifiedMessageEventRecorder(
             MessageEventStatus.CANCELLED,
             "cancelled",
             parentEventId,
-        )
+        ).forEach(::broadcastEventId)
         val id = MessageStoreService.upsertMessageEvent(
             NewMessageEvent(
                 parentEventId = parentEventId,

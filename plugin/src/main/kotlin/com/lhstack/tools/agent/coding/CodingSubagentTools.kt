@@ -137,7 +137,7 @@ private class SubagentRunTool(
     override fun definition(prompt: String): ToolDefinition =
         ToolDefinition(
             name = "subagent_run",
-            description = "运行当前编码环境允许的 SubAgent 执行隔离子任务。SubAgent 继承当前工作区，不能再调用其他 SubAgent。",
+            description = "运行当前编码环境允许的 SubAgent 执行隔离子任务。SubAgent 继承当前工作区，不能再调用其他 SubAgent。设置 background 后立即返回 run_id，结果自动送达，不要轮询或重复运行。",
             parameters =
                 JsonParser.parseString(
                     """
@@ -148,7 +148,8 @@ private class SubagentRunTool(
                         "scope": {"type":"string","enum":["global","project"]},
                         "title": {"type": "string", "description": "本次运行的短标题，显示在时间线中"},
                         "task": {"type": "string", "description": "交给 SubAgent 的完整任务"},
-                        "context": {"type": "string", "description": "可选补充上下文"}
+                        "context": {"type": "string", "description": "可选补充上下文"},
+                        "background": {"type": "boolean", "description": "后台运行，默认 false"}
                       },
                       "required": ["scope", "agent_id", "title", "task"]
                     }
@@ -157,8 +158,10 @@ private class SubagentRunTool(
                 ),
         )
 
-    override fun executeBlocking(args: JsonElement): ToolExecutionResult {
-        val result = callJsonBlocking(args).asJsonObject
+    override fun executeBlocking(args: JsonElement): ToolExecutionResult = executionResult(callJsonBlocking(args).asJsonObject)
+
+    private fun executionResult(result: JsonObject): ToolExecutionResult {
+        if (result["status"].asString == "accepted") return ToolExecutionResult(result)
         val status = ToolExecutionStatus.fromValue(result["status"].asString)
         val output = result["output"]?.takeUnless { it.isJsonNull }?.asString.orEmpty()
         val error = result["error"]?.takeUnless { it.isJsonNull }?.asString
@@ -185,12 +188,21 @@ private class SubagentRunTool(
                 ?.asString
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-        require(title.isNotEmpty()) { "SubAgent title 不能为空" }
+        require(title.length in 1..200) { "SubAgent title 必须为 1–200 字符" }
         require(task.isNotEmpty()) { "SubAgent task 不能为空" }
         val entry =
             entries.firstOrNull { it.id == agentId && it.scope == scope }
                 ?: throw IllegalStateException("当前编码环境未授权该 SubAgent")
-        return runSubagent(entry, title, task, context)
+        val background = obj.get("background")?.let {
+            require(it.isJsonPrimitive && it.asJsonPrimitive.isBoolean) { "background 必须是布尔值" }
+            it.asBoolean
+        } ?: false
+        if (background) {
+            return CodingBackgroundTasks.start(sessionId, turnId, "subagent", title) { runId, eventId, parentCancel ->
+                executionResult(runSubagent(entry, title, task, context, runId, parentCancel, eventId))
+            }
+        }
+        return runSubagent(entry, title, task, context, "coding_subagent_${UUID.randomUUID().toString().replace("-", "")}", toolCancelSlot?.get())
     }
 
     private fun runSubagent(
@@ -198,7 +210,10 @@ private class SubagentRunTool(
         title: String,
         task: String,
         context: String?,
-    ): JsonElement {
+        runId: String,
+        parentCancel: ModelCancel?,
+        backgroundEventId: Long? = null,
+    ): JsonObject {
         val agent = resolved.agent
         val agentId = "${resolved.scope}:agent:${resolved.id}"
         val entry = resolved.policy
@@ -214,7 +229,8 @@ private class SubagentRunTool(
         val availableSkills = ResourceConfigService.global.listSkills()
         val enabledSkills = AgentRuntime.enabledSkills(agent.extConfig, availableSkills)
         val enabledTools = restrictedTools(AgentRuntime.enabledTools(agent.extConfig), entry)
-        val cancel = ModelCancel(toolCancelSlot ?: AtomicReference())
+        val subagentToolSlot = AtomicReference<ModelCancel>()
+        val cancel = ModelCancel(subagentToolSlot)
         val session = ChatSessionService.sessionById(sessionId)
         val sessionName = session?.title?.takeIf { it.isNotBlank() } ?: "coding-$sessionId"
         val sessionKey = sessionId.toString()
@@ -314,7 +330,7 @@ private class SubagentRunTool(
                 .joinToString("\n") { "- Skill [global] ${it.name}: ${it.description.orEmpty()}" }
         val scopedPreamble = preamble + resources.prompt() + "\n" + globalSkillPrompt
         val prompt = if (context.isNullOrBlank()) "任务：$task" else "任务：$task\n\n补充上下文：$context"
-        val runId = "coding_subagent_${UUID.randomUUID().toString().replace("-", "")}"
+        if (parentCancel?.isCancelled() == true) throw com.lhstack.tools.agent.model.http.ModelRequestCancelledException()
         val recorder =
             UnifiedMessageEventRecorder.startSubagentEvent(
                 sessionId = sessionId,
@@ -325,29 +341,29 @@ private class SubagentRunTool(
                 title = title,
                 task = task,
                 broadcaster = broadcaster,
+                backgroundEventId = backgroundEventId,
             )
         val subagentModelCancel = ModelCancel()
-        val subagentToolSlot = AtomicReference<ModelCancel>()
-        val cancelRequested = AtomicBoolean(false)
-        val parentCancel = toolCancelSlot?.get()
+        val timedOut = AtomicBoolean(false)
         val interruptId =
             parentCancel?.registerInterrupt {
-                cancelRequested.set(true)
-                subagentToolSlot.get()?.cancel()
                 subagentModelCancel.cancel()
+                subagentToolSlot.get()?.cancel()
             }
+        val timeoutSeconds = agent.maxRuntimeSecs ?: 1800L.takeIf { backgroundEventId != null }
         val timeoutExecutor =
-            agent.maxRuntimeSecs?.let {
+            timeoutSeconds?.let {
                 java.util.concurrent.Executors.newSingleThreadScheduledExecutor { action ->
                     Thread(action, "jtools-subagent-timeout").apply { isDaemon = true }
                 }
             }
         val timeoutTask =
-            agent.maxRuntimeSecs?.let { seconds ->
+            timeoutSeconds?.let { seconds ->
                 timeoutExecutor!!.schedule(
                     {
-                        subagentToolSlot.get()?.cancel()
+                        timedOut.set(true)
                         subagentModelCancel.cancel()
+                        subagentToolSlot.get()?.cancel()
                     },
                     seconds,
                     java.util.concurrent.TimeUnit.SECONDS,
@@ -398,6 +414,7 @@ private class SubagentRunTool(
                     toolCancel = ModelCancel(subagentToolSlot),
                     toolCancelSlot = subagentToolSlot,
                 )
+            if (subagentModelCancel.isCancelled()) throw com.lhstack.tools.agent.model.http.ModelRequestCancelledException()
             val payload =
                 subagentResult(
                     runId,
@@ -412,15 +429,17 @@ private class SubagentRunTool(
                 )
             recorder.recordTurnUsage(turnId, result.value.get("usage") ?: JsonObject())
             recorder.completeTurn(turnId)
-            recorder.finishSubagentEvent(turnId, MessageEventStatus.COMPLETED, payload)
+            recorder.finishSubagentEvent(MessageEventStatus.COMPLETED, payload)
             payload
-        } catch (error: ModelRequestException) {
-            val cancelled = cancelRequested.get() || subagentModelCancel.isCancelled()
+        } catch (error: Exception) {
+            val cancelled = parentCancel?.isCancelled() == true
             val status = if (cancelled) "cancelled" else "failed"
+            val message = if (timedOut.get() && !cancelled) "SubAgent 执行超时（$timeoutSeconds 秒）" else (error.message ?: error.toString())
+            val requestError = error as? ModelRequestException
             val eventStatus =
                 if (cancelled) MessageEventStatus.CANCELLED else MessageEventStatus.FAILED
             if (cancelled) recorder.recordCancellation(turnId)
-            else recorder.recordFailure(turnId, error.message ?: error.toString())
+            else recorder.recordFailure(turnId, message)
             val payload =
                 subagentResult(
                     runId,
@@ -429,17 +448,12 @@ private class SubagentRunTool(
                     title,
                     task,
                     status,
-                    error.logId,
-                    error.partialResponse ?: JsonObject(),
-                    if (cancelled) null else (error.message ?: error.toString()),
+                    requestError?.logId,
+                    requestError?.partialResponse ?: JsonObject(),
+                    message.takeUnless { cancelled },
                 )
-            recorder.finishSubagentEvent(
-                turnId,
-                eventStatus,
-                payload,
-                if (cancelled) null else error.message,
-            )
-            if (cancelled) payload else throw error
+            recorder.finishSubagentEvent(eventStatus, payload, message.takeUnless { cancelled })
+            payload
         } finally {
             timeoutTask?.cancel(false)
             timeoutExecutor?.shutdownNow()

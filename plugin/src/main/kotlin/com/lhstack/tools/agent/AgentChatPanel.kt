@@ -45,6 +45,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.SimpleToolWindowPanel
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.lhstack.tools.agent.coding.CodingPromptFileSupport
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.intellij.ui.components.JBScrollPane
@@ -362,7 +363,7 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
             project, "确定清空当前会话的全部对话记录？", "清空会话", Messages.getQuestionIcon()
         )
         if (confirm != Messages.YES) return
-        MessageStoreService.clearSession(record.id)
+        MessageProcessor.clearSession(record.id)
         reloadBrowserConversation(record.id)
     }
 
@@ -374,7 +375,7 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
 
     private fun clearCurrentSessionFromBrowser() {
         val sessionId = currentSessionId ?: throw IllegalStateException("没有选中会话")
-        MessageStoreService.clearSession(sessionId)
+        MessageProcessor.clearSession(sessionId)
         reloadBrowserConversation(sessionId)
         Unit
     }
@@ -1208,6 +1209,61 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
         updateStatus()
     }
 
+    private fun handlePromptFiles(type: String, id: String?, payload: com.google.gson.JsonObject): Any? {
+        val files = CodingPromptFileSupport
+        if (type == "promptFiles.list") return files.views(project)
+        val selected = if (type == "promptFiles.add" || type == "promptFiles.edit") {
+            val root = File(requireNotNull(project.basePath) { "项目没有本地目录" })
+            val initial = if (type == "promptFiles.edit") {
+                val entry = files.entries(project).firstOrNull { it.id == id } ?: error("附件不存在")
+                requireNotNull(File(requireNotNull(entry.path) { "默认附件不能编辑" }).parentFile) { "附件路径没有父目录" }
+            } else root
+            onUiWait {
+                val vfs = LocalFileSystem.getInstance()
+                val directory = vfs.refreshAndFindFileByIoFile(initial)
+                    ?: error("无法打开提示词附件所在目录：$initial")
+                val descriptor = FileChooserDescriptor(true, false, false, false, false, false)
+                    .withTitle(if (type == "promptFiles.edit") "更换提示词附件" else "添加提示词附件")
+                FileChooser.chooseFile(descriptor, project, directory)?.let {
+                    require(it.isInLocalFileSystem && !it.isDirectory) { "请选择本地文件" }
+                    java.nio.file.Path.of(it.path)
+                }
+            } ?: return null
+        } else null
+        files.mutate(project) { entries ->
+            if (type == "promptFiles.add") {
+                entries.add(files.custom(requireNotNull(selected)))
+                return@mutate
+            }
+            val index = entries.indexOfFirst { it.id == id }
+            require(index >= 0) { "附件不存在" }
+            val entry = entries[index]
+            when (type) {
+                "promptFiles.edit" -> {
+                    require(entry.path != null) { "默认附件不能编辑" }
+                    entries[index] = entry.copy(path = requireNotNull(selected).toString())
+                }
+                "promptFiles.remove" -> {
+                    require(entry.path != null) { "默认附件不能删除，可将其停用" }
+                    entries.removeAt(index)
+                }
+                "promptFiles.toggle" -> {
+                    val enabled = payload.get("enabled")
+                    require(enabled?.isJsonPrimitive == true && enabled.asJsonPrimitive.isBoolean) { "缺少附件启用状态" }
+                    entries[index] = entry.copy(enabled = enabled.asBoolean)
+                }
+                "promptFiles.move" -> {
+                    val direction = payload.get("direction")?.asString
+                    val target = index + when (direction) { "up" -> -1; "down" -> 1; else -> error("无效的排序方向") }
+                    if (target in entries.indices) entries.add(target, entries.removeAt(index))
+                }
+                else -> error("不支持的提示词附件操作")
+            }
+        }
+        currentSessionId?.let(MessageProcessor::notifySessionUsage)
+        return files.views(project)
+    }
+
     private fun handleBrowserCommand(command: AgentBrowserCommand): Any? {
         val payload = command.payload
         val id = payload.get("id")?.takeUnless { it.isJsonNull }?.asString
@@ -1253,6 +1309,8 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
             }
             "resource.open", "resource.preview", "resource.media" -> handleLocalResource(command.type,payload)
             "attachment.choose" -> chooseAttachments()
+            "promptFiles.list", "promptFiles.add", "promptFiles.edit", "promptFiles.remove",
+            "promptFiles.toggle", "promptFiles.move" -> handlePromptFiles(command.type, id, payload)
             "attachment.paste" -> pasteAttachmentsFromClipboard()
             "attachment.remove" -> id?.let { attachmentId -> draftAttachments.firstOrNull { it.id == attachmentId }?.let(::removeDraftAttachment) }
             "draft.restore" -> restoreDraftAttachments(payload)
@@ -1317,9 +1375,37 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
                 MessageProcessor.updatePending(sessionId, taskId, requireNotNull(text) { "缺少队列消息内容" }, payloadAttachmentIds(payload))
                 reloadBrowserTasks(sessionId)
             }
+            "question.submit" -> {
+                val sessionId = currentSessionId ?: error("没有选中会话")
+                require(payload.get("sessionId")?.asLong == sessionId) { "会话已切换" }
+                val turnId = payload.get("turnId")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                    ?.asString?.takeIf { it.isNotBlank() } ?: error("缺少提问轮次 ID")
+                val answers = payload.get("answers")?.takeIf { it.isJsonArray }?.asJsonArray ?: error("缺少答复列表")
+                MessageProcessor.answerQuestions(sessionId, turnId, answers.map { element ->
+                    require(element.isJsonObject) { "答复格式无效" }
+                    val answer = element.asJsonObject
+                    val eventId = answer.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
+                        ?: error("缺少问题 ID")
+                    val skip = answer.get("skip")?.let {
+                        require(it.isJsonPrimitive && it.asJsonPrimitive.isBoolean) { "跳过状态无效" }
+                        it.asBoolean
+                    } ?: false
+                    val value = answer.get("text")?.let {
+                        require(it.isJsonPrimitive && it.asJsonPrimitive.isString) { "答复必须是字符串" }
+                        it.asString
+                    }
+                    MessageStoreService.QuestionAnswer(eventId, value, skip)
+                })
+            }
+            "background.cancel" -> {
+                val sessionId = currentSessionId ?: error("没有选中会话")
+                require(payload.get("sessionId")?.asLong == sessionId) { "会话已切换" }
+                val eventId = requireNotNull(id?.toLongOrNull()) { "缺少事件 ID" }
+                check(MessageProcessor.cancelBackground(sessionId, eventId)) { "后台任务已结束" }
+            }
             "timeline.event" -> {
                 val eventId = requireNotNull(id?.toLongOrNull()) { "缺少事件 ID" }
-                MessageStoreService.messageEvent(eventId, true)?.toBrowserJson()
+                MessageStoreService.messageEvent(eventId, true)?.takeIf { it.sessionId == currentSessionId }?.toBrowserJson()
             }
             "timeline.deleteTurn" -> currentSessionId?.let { sessionId ->
                 val turnId = payload.get("turnId")?.takeUnless { it.isJsonNull }?.asString
@@ -1495,8 +1581,8 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
 
     private fun onMessageRuntimeEvent(payload: JsonObject) {
         val sessionId = payload.get("session_id")?.takeIf { it.isJsonPrimitive }?.asLong ?: return
-        if (currentSessionId != sessionId) return
         onUi {
+            if (currentSessionId != sessionId) return@onUi
             when (payload.get("type")?.asString) {
                 "message_event" -> {
                     val event = upsertBrowserEvent(payload) ?: return@onUi

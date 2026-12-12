@@ -142,7 +142,7 @@ object RuntimeTools {
         )
     }
 
-    private fun bashMaxOutputChars(codingSession: Boolean): Int {
+    internal fun bashMaxOutputChars(codingSession: Boolean): Int {
         val key = if (codingSession) "coding.bash.max_output_chars" else "bash.max_output_chars"
         return BashOutputSupport.validateConfiguredLimit(SettingService.setting(key) ?: "8000")
     }

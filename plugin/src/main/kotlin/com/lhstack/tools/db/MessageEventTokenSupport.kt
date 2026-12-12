@@ -2,6 +2,7 @@ package com.lhstack.tools.db
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lhstack.tools.agent.coding.CodingRuntimeDelivery
 import java.sql.Connection
 import kotlin.math.ceil
 
@@ -24,7 +25,8 @@ internal object MessageEventTokenSupport {
     fun projectedText(eventType: String, context: JsonObject): String {
         val payload = context.get("message")?.takeIf { it.isJsonObject }?.asJsonObject ?: context
         return when (eventType) {
-            "user_message", "append_message" -> historicalUserText(payload)
+            "user_message", "append_message" -> CodingRuntimeDelivery.questionReplyText(payload) ?: historicalUserText(payload)
+            "runtime_delivery" -> CodingRuntimeDelivery.text(context)
             "model_reply", "subagent" -> buildString {
                 if (context.has("message")) append(nestedToolText(payload))
                 append(firstText(payload, "response", "text", "content"))

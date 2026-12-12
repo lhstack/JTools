@@ -1,9 +1,14 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { ChatDotRound, ChatLineRound, Collection, InfoFilled, Loading, Paperclip, RefreshRight, Tools, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowRight, ChatDotRound, CircleCheck, Collection, Connection, InfoFilled, Loading, MagicStick, Paperclip, RefreshRight, Tools, WarningFilled } from '@element-plus/icons-vue'
+import RuntimeEventCard from './RuntimeEventCard.vue'
+import QuestionHistoryCard from './QuestionHistoryCard.vue'
+import TranscriptEventRow from './TranscriptEventRow.vue'
+import TranscriptDisclosure from './TranscriptDisclosure.vue'
 import ImagePreview from './ImagePreview.vue'
 import MarkdownContent from './MarkdownContent.vue'
+import { projectTranscript, projectAssistant, isPrompt, attachmentsOf, messageText, thinkingText, toolPresentation } from './transcriptModel.js'
 import { useI18n } from '../../composables/useI18n.js'
 import { attachmentUrl as defaultAttachmentUrl, invokeErrorMessage, isDesktopApp, isImageAttachment, attachmentImageSource, loadAttachmentPreview, openDesktopAttachment } from './attachmentUtils.js'
 
@@ -15,7 +20,8 @@ const props = defineProps({
   messageTasks: { type: Array, default: () => [] },
   attachmentUrl: { type: Function, default: null },
   attachmentKind: { type: String, default: 'chat' },
-  loadEventDetail: { type: Function, default: null }
+  loadEventDetail: { type: Function, default: null },
+  dockRuntime: Boolean
 })
 const emit = defineEmits(['delete-turn', 'preview-attachment', 'event-loaded', 'layout-changed'])
 
@@ -27,10 +33,81 @@ const copyRawLabel = ref('')
 const attachmentPreviewVisible = ref(false)
 const attachmentPreview = ref(null)
 const previewUrls = reactive({})
+const runtimeStatus = { running: '进行中', completed: '已完成', failed: '失败', cancelled: '已取消' }
 
 const expandedMessageEventIds = ref(new Set())
 const loadingMessageEventIds = ref(new Set())
+const messageEventLoadErrors = ref({})
 const messageEventScrollAnchors = new Map()
+const transcript = computed(() => projectTranscript(props.events || []))
+const projectedParts = computed(() => new Map(transcript.value.turns.map(turn => [turn.turnId,
+  turn.parts.map(part => ({ ...part, projection: projectAssistant(part.events, props.dockRuntime) })),
+])))
+const deleteReplyIds = computed(() => new Map(transcript.value.turns.map((turn) => [
+  turn.turnId,
+  turn.events.findLast((event) => event.event_type === 'model_reply')?.id
+])))
+const openProcessIds = ref(new Set())
+const openTurnProcessIds = ref(new Set())
+const openAnswerProgressIds = ref(new Set())
+const stableId = (...parts) => parts.map((part) => String(part ?? '').replace(/[^\p{L}\p{N}_.-]/gu, '_')).join(':')
+const turnProcessId = (turnId, partIndex) => stableId('turn-process', turnId, partIndex)
+
+const transcriptUi = {
+  copyReply(event) { return copyModelReply(event) },
+  openRawReply(event) { openRawMessage(event) },
+  isOpen(id, defaultOpen = false) {
+    const set = openProcessIds.value
+    return set.has(id) || (!set.has(`!${id}`) && defaultOpen)
+  },
+  toggle(id, defaultOpen, event) {
+    const next = new Set(openProcessIds.value)
+    if (next.has(id) || (!next.has(`!${id}`) && defaultOpen)) { next.delete(id); next.add(`!${id}`) }
+    else { next.delete(`!${id}`); next.add(id) }
+    openProcessIds.value = next
+    emit('layout-changed', captureMessageEventAnchor(id, event?.target))
+  },
+  isTurnOpen(id) {
+    const set = openTurnProcessIds.value
+    return set.has(id)
+  },
+  toggleTurn(id, event) {
+    const next = new Set(openTurnProcessIds.value)
+    if (next.has(id)) { next.delete(id); next.add(`!${id}`) }
+    else { next.delete(`!${id}`); next.add(id) }
+    openTurnProcessIds.value = next
+    emit('layout-changed', captureMessageEventAnchor(id, event?.target))
+  },
+  isProgressOpen(id) { return openAnswerProgressIds.value.has(id) },
+  toggleProgress(id, event) {
+    const next = new Set(openAnswerProgressIds.value)
+    next.has(id) ? next.delete(id) : next.add(id)
+    openAnswerProgressIds.value = next
+    emit('layout-changed', captureMessageEventAnchor(id, event?.target))
+  },
+  isLoading(id) { return loadingMessageEventIds.value.has(String(id)) },
+  loadError(id) { return messageEventLoadErrors.value[String(id)] || '' },
+  sessionId() { return props.sessionId },
+  children(id) { return transcript.value.children.get(String(id)) || [] },
+  async load(id) {
+    const key = String(id)
+    if (!props.loadEventDetail || loadingMessageEventIds.value.has(key)) return
+    messageEventLoadErrors.value = { ...messageEventLoadErrors.value, [key]: '' }
+    loadingMessageEventIds.value = new Set([...loadingMessageEventIds.value, key])
+    try {
+      const detail = await props.loadEventDetail(key)
+      if (!detail) throw new Error('事件详情为空')
+      emit('event-loaded', detail)
+    } catch (error) {
+      messageEventLoadErrors.value = { ...messageEventLoadErrors.value, [key]: error?.message || String(error) }
+    } finally {
+      const next = new Set(loadingMessageEventIds.value)
+      next.delete(key)
+      loadingMessageEventIds.value = next
+      emit('layout-changed', captureMessageEventAnchor(key, document.querySelector(`[data-event-id="${CSS.escape(key)}"]`)))
+    }
+  }
+}
 
 function formatEventTime(value) {
   if (!value) return ''
@@ -113,21 +190,9 @@ function setMessageEventExpanded(eventId, expanded, toggleEvent) {
   else next.delete(eventId)
   expandedMessageEventIds.value = next
   emit('layout-changed', anchor)
-  if (!expanded || !props.loadEventDetail || !Number.isFinite(Number(eventId))) return
-  const event = (props.events || []).find((item) => Number(item.id) === Number(eventId))
-  if (event?.context || loadingMessageEventIds.value.has(eventId)) return
-  loadingMessageEventIds.value = new Set([...loadingMessageEventIds.value, eventId])
-  Promise.resolve(props.loadEventDetail(eventId))
-    .then((detail) => {
-      if (detail) emit('event-loaded', detail)
-    })
-    .catch(() => {})
-    .finally(() => emit('layout-changed', anchor))
-    .finally(() => {
-      const loading = new Set(loadingMessageEventIds.value)
-      loading.delete(eventId)
-      loadingMessageEventIds.value = loading
-    })
+  if (!expanded) return
+  const current = (props.events || []).find((item) => String(item.id) === key)
+  if (!current?.context) transcriptUi.load(key)
 }
 
 function eventContext(event) {
@@ -601,8 +666,46 @@ function toolResult(event) {
 </script>
 
 <template>
-<section class="conversation-timeline" @click="rememberMessageEventPosition">
-  <article v-for="turn in conversationTurns" :key="turn.turnId" class="conversation-turn">
+<section class="conversation-timeline pi-conversation-timeline" @click="rememberMessageEventPosition">
+  <article v-for="turn in transcript.turns" :key="turn.turnId" class="conversation-turn pi-turn">
+    <template v-for="(part, partIndex) in projectedParts.get(turn.turnId)" :key="`${turn.turnId}:${partIndex}`">
+      <div v-if="part.prompt" :data-event-id="part.prompt.id" class="pi-user-row">
+        <div class="pi-user-message"><div v-if="eventTextValue(part.prompt)" class="pi-user-text">{{ eventTextValue(part.prompt) }}</div>
+          <div v-if="attachmentsOf(part.prompt).length" class="pi-user-attachments">
+            <template v-for="attachment in attachmentsOf(part.prompt)" :key="attachment.id">
+              <button v-if="isImageAttachment(attachment)" type="button" class="user-attachment" @click="previewEventAttachment(part.prompt, attachment)"><img v-if="previewSrc(attachment, part.prompt)" :src="previewSrc(attachment, part.prompt)" :alt="attachment.file_name" loading="lazy" /><span v-else class="user-attachment-placeholder">{{ attachment.file_name || '图片' }}</span></button>
+              <a v-else class="pi-file-chip" :href="previewSrc(attachment, part.prompt)" :title="attachment.file_name" @click="openEventAttachment(part.prompt, attachment, $event)"><el-icon><Paperclip /></el-icon>{{ attachment.file_name }}</a>
+            </template>
+          </div>
+        </div>
+      </div>
+      <div v-if="part.projection.process.length || part.projection.output.length" class="pi-assistant-turn" :data-turn-id="turn.turnId">
+        <div class="pi-turn-content"><template v-for="segment in ['process', 'output']" :key="segment">
+          <section v-if="segment === 'process' && part.projection.process.length" class="pi-turn-process" :class="{ 'is-open': transcriptUi.isTurnOpen(turnProcessId(turn.turnId, partIndex)) }">
+            <button type="button" class="pi-process-header" :aria-expanded="transcriptUi.isTurnOpen(turnProcessId(turn.turnId, partIndex))" @click="transcriptUi.toggleTurn(turnProcessId(turn.turnId, partIndex), $event)">
+              <el-icon class="pi-icon"><MagicStick /></el-icon><span class="pi-process-label">{{ turnTask(turn)?.status === 'processing' || turnTask(turn)?.status === 'pending' ? '正在执行' : '执行过程' }}</span><i v-if="turnTask(turn)?.status === 'processing' || turnTask(turn)?.status === 'pending'" class="pi-live-marker" aria-hidden="true" /><template v-if="part.projection.process.filter(event => event.event_type === 'tool_call').length"><span class="pi-process-separator" aria-hidden="true">·</span><span class="pi-process-count">{{ part.projection.process.filter(event => event.event_type === 'tool_call').length }} 个工具调用</span></template>
+            </button>
+            <div v-if="transcriptUi.isTurnOpen(turnProcessId(turn.turnId, partIndex))" class="pi-process-body">
+              <template v-for="(group, groupIndex) in part.projection.groups" :key="`${turn.turnId}:${partIndex}:${groupIndex}`">
+                <TranscriptEventRow v-for="event in group.events" :key="event.id" :event="event" :ui="transcriptUi" :live="event.status === 'running'" :progress="group.kind === 'progress'" />
+              </template>
+            </div>
+          </section>
+          <template v-else-if="segment === 'output'">
+            <TranscriptEventRow v-for="event in part.projection.output" :key="event.id" :event="event" :ui="transcriptUi" :live="event.status === 'running'">
+              <template #after-reply-actions>
+                <el-button v-if="event.id === deleteReplyIds.get(turn.turnId)" link size="small" type="danger" class="pi-turn-delete" @click.stop="deleteTurn(turn)">{{ t('common.delete') }}</el-button>
+              </template>
+            </TranscriptEventRow>
+          </template>
+        </template></div>
+      </div>
+    </template>
+    <div v-if="turn.events.length && deleteReplyIds.get(turn.turnId) == null" class="pi-turn-actions">
+      <el-button link size="small" type="danger" @click.stop="deleteTurn(turn)">{{ t('common.delete') }}</el-button>
+    </div>
+  </article>
+  <article v-for="turn in conversationTurns" :key="`legacy-${turn.turnId}`" v-if="false" class="conversation-turn">
     <template v-for="(item, itemIndex) in turn.items" :key="item.kind === 'user' ? item.event.id : `timeline-${itemIndex}`">
     <div v-if="item.kind === 'user'" :data-event-id="item.event.id" class="user-event-row">
       <div class="user-message">
@@ -642,17 +745,30 @@ function toolResult(event) {
 
     <div v-else class="assistant-timeline">
       <div class="timeline-track">
-        <div v-for="event in item.events" :key="event.id" :data-event-id="event.id" class="timeline-event-row" :class="`event-kind-${event.event_type}`">
+        <div v-for="event in item.events" v-show="!dockRuntime || event.status !== 'running' || !['user_question', 'background_task'].includes(event.event_type)" :key="event.id" :data-event-id="event.id" class="timeline-event-row" :class="`event-kind-${event.event_type}`">
+
+          <template v-if="event.event_type === 'user_question' || event.event_type === 'background_task'">
+            <QuestionHistoryCard v-if="event.event_type === 'user_question'" :event="event" />
+            <RuntimeEventCard v-else-if="event.event_type === 'background_task'" :event="event" />
+          </template>
+
+          <div v-else-if="event.event_type === 'runtime_delivery'" class="runtime-notice">
+            <InfoFilled />
+            <span>后台结果通知<span v-if="eventContext(event).title"> · {{ eventContext(event).title }}</span></span>
+            <span v-if="eventContext(event).status" class="runtime-status" :data-state="eventContext(event).status">{{ runtimeStatus[eventContext(event).status] }}</span>
+          </div>
 
           <details
-              v-if="event.event_type === 'model_reasoning'"
+              v-else-if="event.event_type === 'model_reasoning'"
               class="reasoning-event"
               :open="isMessageEventExpanded(event.id)"
               @toggle="setMessageEventExpanded(event.id, $event.target.open, $event)"
           >
             <summary>
-              <span class="timeline-icon reasoning" aria-hidden="true"><el-icon><ChatLineRound /></el-icon></span>
-              <span>{{ eventSummary(event) }}</span>
+              <span class="timeline-icon reasoning" aria-hidden="true"><el-icon><MagicStick /></el-icon></span>
+              <span class="activity-title">{{ eventSummary(event) }}</span>
+              <span v-if="reasoningText(event)" class="activity-preview" dir="auto">{{ reasoningText(event) }}</span>
+              <el-icon class="activity-caret" aria-hidden="true"><ArrowRight /></el-icon>
             </summary>
             <div class="reasoning-detail">{{ reasoningText(event) }}</div>
           </details>
@@ -666,7 +782,10 @@ function toolResult(event) {
           >
             <summary>
               <span class="timeline-icon tool" :class="`status-${toolStatus(event)}`" aria-hidden="true"><el-icon><Tools /></el-icon></span>
-              <span>{{ eventSummary(event) }}</span>
+              <span class="activity-title">{{ eventSummary(event) }}</span>
+              <el-icon v-if="toolStatus(event) === 'running'" class="is-loading activity-state" aria-hidden="true"><Loading /></el-icon>
+              <el-icon v-else-if="toolStatus(event) === 'failed'" class="activity-state is-failed" aria-hidden="true"><WarningFilled /></el-icon>
+              <el-icon class="activity-caret" aria-hidden="true"><ArrowRight /></el-icon>
             </summary>
             <div class="tool-event-detail">
               <div class="tool-value-pane">
@@ -706,8 +825,10 @@ function toolResult(event) {
                     @toggle="setMessageEventExpanded(child.id, $event.target.open, $event)"
                 >
                   <summary>
-                    <span class="timeline-icon reasoning" aria-hidden="true"><el-icon><ChatLineRound /></el-icon></span>
-                    <span>{{ eventSummary(child) }}</span>
+                    <span class="timeline-icon reasoning" aria-hidden="true"><el-icon><MagicStick /></el-icon></span>
+                    <span class="activity-title">{{ eventSummary(child) }}</span>
+                    <span v-if="reasoningText(child)" class="activity-preview" dir="auto">{{ reasoningText(child) }}</span>
+                    <el-icon class="activity-caret" aria-hidden="true"><ArrowRight /></el-icon>
                   </summary>
                   <div class="reasoning-detail">{{ reasoningText(child) }}</div>
                 </details>
@@ -720,7 +841,10 @@ function toolResult(event) {
                 >
                   <summary>
                     <span class="timeline-icon tool" :class="`status-${toolStatus(child)}`" aria-hidden="true"><el-icon><Tools /></el-icon></span>
-                    <span>{{ eventSummary(child) }}</span>
+                    <span class="activity-title">{{ eventSummary(child) }}</span>
+                    <el-icon v-if="toolStatus(child) === 'running'" class="is-loading activity-state" aria-hidden="true"><Loading /></el-icon>
+                    <el-icon v-else-if="toolStatus(child) === 'failed'" class="activity-state is-failed" aria-hidden="true"><WarningFilled /></el-icon>
+                    <el-icon class="activity-caret" aria-hidden="true"><ArrowRight /></el-icon>
                   </summary>
                   <div class="tool-event-detail">
                     <div class="tool-value-pane">
@@ -941,6 +1065,157 @@ function toolResult(event) {
 </template>
 
 <style scoped>
+.pi-transcript-turn { display: flex; flex-direction: column; gap: 14px; }
+.pi-turn { gap: 15px; }
+.pi-assistant-turn { min-width: 0; padding: 0 9px; }
+.pi-turn-content { display: grid; gap: 13px; min-width: 0; }
+.pi-user-row { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; padding: 0 9px; }
+.pi-user-row > time { color: var(--el-text-color-placeholder); font-size: 11px; }
+.pi-user-message { width: fit-content; max-width: min(82%, 760px); min-width: 36px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--jb-accent) 28%, var(--jb-border)); border-radius: 14px 14px 4px 14px; background: color-mix(in srgb, var(--jb-accent) 9%, var(--jb-panel)); color: var(--jb-text); overflow-wrap: anywhere; }
+.pi-user-text { white-space: pre-wrap; line-height: 1.65; }
+:deep(.pi-stopped) { display: flex; align-items: center; gap: 6px; color: var(--jb-muted); font-size: 11px; line-height: 1.5; }
+:deep(.pi-stopped > span) { inline-size: 7px; block-size: 7px; border: 1px solid currentColor; border-radius: 1px; }
+:deep(.pi-reply-actions) { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; padding-top: 0; }
+:deep(.pi-reply-actions .el-button) { height: 23px; margin: 0; color: var(--jb-muted); }
+:deep(.pi-reply-actions .el-button:hover) { color: var(--jb-text); background: transparent; }
+:deep(.pi-reply-actions .pi-turn-delete:hover), :deep(.pi-reply-actions .pi-turn-delete:focus-visible) { color: var(--el-color-danger); }
+.pi-user-attachments { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+.pi-file-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; padding: 5px 8px; border: 1px solid var(--el-border-color-lighter); border-radius: 7px; color: var(--el-text-color-regular); font-size: 12px; text-decoration: none; }
+.pi-file-chip > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pi-answer { min-width: 0; color: var(--el-text-color-primary); line-height: 1.7; }
+.pi-progress { padding: 5px 9px; border-inline-start: 2px solid var(--el-border-color); color: var(--el-text-color-secondary); font-size: 12px; }
+.pi-progress :deep(.markdown-body) { font-size: 12px; }
+.pi-turn-process { min-width: 0; }
+.pi-process-header, :deep(.pi-row) { display: flex; align-items: center; gap: 4px; width: 100%; min-width: 0; min-height: 24px; padding: 2px 4px; border: 0; border-radius: 4px; background: transparent; color: var(--jb-muted); text-align: left; cursor: pointer; }
+.pi-process-header { min-height: 24px; padding: 2px 0; border: 0; border-radius: 4px; }
+:deep(.pi-row) { width: calc(100% + 8px); margin-inline: -4px; }
+.pi-process-header .pi-icon { color: var(--jb-muted); }
+.pi-process-header[aria-expanded='true'], .pi-process-header:hover { background: transparent; color: var(--el-text-color-primary); }
+:deep(.pi-row:hover) { background: transparent; color: var(--el-text-color-primary); }
+.pi-process-header:focus-visible, :deep(.pi-row:focus-visible) { outline: 2px solid color-mix(in srgb, var(--jb-accent) 48%, transparent); outline-offset: 1px; }
+.pi-process-header > .pi-process-label, :deep(.pi-row-label) { flex: 0 0 auto; min-width: 0; color: var(--el-text-color-regular); font-size: 12px; font-weight: 500; white-space: nowrap; }
+:deep(.pi-row:hover .pi-row-label) { color: var(--el-text-color-primary); }
+.pi-process-count, :deep(.pi-summary) { flex: 1 1 0%; min-width: 0; max-width: 100%; overflow: hidden; color: var(--jb-muted); font-size: 11px; font-weight: 400; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
+.pi-process-count { flex: 0 0 auto; }
+.pi-process-separator { flex: 0 0 auto; color: var(--jb-muted); }
+.pi-live-marker { flex: 0 0 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--chat-running); }
+.pi-process-header .pi-icon, :deep(.pi-icon) { flex: 0 0 auto; color: var(--jb-muted); }
+.pi-process-body { display: grid; gap: 6px; margin: 4px 0 5px; padding-inline-start: 12px; }
+:deep(.pi-disclosure) { min-width: 0; }
+:deep(.pi-disclosure-body) { position: relative; margin: 4px 0 6px 24px; padding: 4px 0 8px 12px; border-inline-start: 0; }
+:deep(.event-kind-tool_call > .pi-disclosure > .pi-disclosure-body) { margin-inline-start: 12px; padding-inline-start: 0; border-inline-start: 0; }
+:deep(.pi-collapse-rail) { position: absolute; top: 0; bottom: 0; left: -16px; width: 12px; padding: 0; border: 0; background: transparent; cursor: pointer; }
+:deep(.pi-collapse-rail::before) { position: absolute; top: 0; bottom: 0; left: 6px; width: 1px; background: transparent; content: ''; }
+:deep(.pi-collapse-rail:hover::before), :deep(.pi-collapse-rail:focus-visible::before) { background: color-mix(in srgb, var(--jb-muted) 55%, transparent); }
+.pi-event { min-width: 0; }
+:deep(.pi-row-label) { color: var(--el-text-color-regular); }
+:deep(.pi-live-label::after) { display: inline-block; width: 5px; height: 5px; margin-inline-start: 6px; border-radius: 50%; background: var(--el-color-primary); content: ''; animation: pi-pulse 1.2s ease-in-out infinite; }
+@keyframes pi-pulse { 50% { opacity: .35; } }
+:deep(.pi-event-status-running:not(.event-kind-model_reasoning) > .pi-disclosure > .pi-row .pi-icon) { color: var(--chat-running); }
+:deep(.pi-event-status-failed > .pi-disclosure > .pi-row .pi-icon) { color: var(--chat-failed); }
+:deep(.pi-event-status-cancelled > .pi-disclosure > .pi-row .pi-icon) { color: var(--jb-muted); }
+:deep(.pi-event-status-completed:not(.event-kind-model_reasoning) > .pi-disclosure > .pi-row .pi-icon) { color: var(--jb-muted); }
+:deep(.event-kind-model_reasoning > .pi-disclosure > .pi-row .pi-icon) { color: var(--jb-muted); }
+:deep(.pi-event-status-failed > .pi-disclosure > .pi-row-state) { color: var(--chat-failed); }
+@media (prefers-reduced-motion: no-preference) {
+  .pi-live-marker { animation: pi-pulse 1.2s ease-in-out infinite; }
+  .pi-process-header, :deep(.pi-row) { transition: color .15s ease, background-color .15s ease; }
+  .pi-process-body, :deep(.pi-disclosure-body) { animation: process-reveal .2s ease-out both; }
+  .pi-user-row { animation: message-arrive .24s ease-out both; }
+  @keyframes process-reveal { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes message-arrive { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+}
+@media (prefers-reduced-motion: reduce) { :deep(.pi-live-label::after), .pi-live-marker { animation: none; } }
+:deep(.pi-summary) { flex: 1 1 0%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:deep(.pi-thinking-excerpt) { max-width: 100%; display: block; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: inherit; }
+:deep(.pi-row-state) { display: inline-flex; align-items: center; flex: 0 0 auto; gap: 3px; margin-inline-start: auto; color: var(--jb-muted); font-size: 11px; }
+:deep(.pi-error), :deep(.pi-output-error) { color: var(--el-color-danger); }
+:deep(.pi-tool-blocks) { display: grid; gap: 6px; }
+:deep(.pi-tool-block) { min-width: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--jb-muted) 22%, transparent); border-radius: 5px; background: var(--jb-panel); }
+:deep(.event-tool-run .pi-tool-blocks) { gap: 8px; }
+:deep(.event-tool-run .pi-tool-block) { overflow: visible; border: 0; border-radius: 0; background: transparent; }
+:deep(.event-tool-run .pi-tool-block > header) { padding: 0 2px 3px; border: 0; background: transparent; }
+:deep(.event-tool-run .pi-tool-block > pre) { max-height: 260px; padding: 0; background: transparent; color: color-mix(in srgb, var(--jb-text) 88%, var(--jb-muted)); font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+:deep(.event-tool-run .pi-tool-block > .pi-output-error) { color: var(--el-color-danger); background: transparent; }
+:deep(.pi-tool-block > header), :deep(.pi-raw-tool > summary) { padding: 5px 8px; border-bottom: 1px solid color-mix(in srgb, var(--jb-muted) 18%, transparent); color: var(--jb-muted); font-size: 11px; }
+:deep(.pi-tool-block > pre), :deep(.pi-raw-tool .pi-tool-block pre) { max-height: 340px; overflow: auto; margin: 0; padding: 7px 9px; background: color-mix(in srgb, var(--jb-text) 4%, var(--jb-panel)); color: var(--jb-text); font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+:deep(.pi-output-command) { color: var(--jb-text) !important; background: color-mix(in srgb, var(--jb-text) 4%, var(--jb-panel)); }
+:deep(.pi-output-file) { max-height: 440px !important; }
+:deep(.pi-tool-block > .pi-output-error) { background: var(--el-color-danger-light-9); }
+:deep(.pi-diff pre) { max-height: 340px; overflow: auto; margin: 0; padding: 8px 10px; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+:deep(.pi-removed) { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
+:deep(.pi-added) { color: var(--el-color-success-dark-2); background: var(--el-color-success-light-9); }
+:deep(.pi-raw-tool) { margin-top: 8px; border-top: 1px solid var(--el-border-color-lighter); }
+:deep(.pi-raw-tool > summary) { padding: 7px 2px; cursor: pointer; color: var(--jb-muted); font-size: 11px; }
+:deep(.pi-note) { margin: 5px 2px; color: var(--el-text-color-secondary); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+:deep(.pi-action) { padding: 0; border: 0; background: none; color: var(--el-color-primary); cursor: pointer; }
+:deep(.pi-thinking) { color: color-mix(in srgb, var(--jb-text) 76%, var(--jb-muted)); }
+:deep(.pi-thinking .markdown-body) { color: color-mix(in srgb, var(--jb-text) 76%, var(--jb-muted)); }
+.pi-turn-actions { display: flex; justify-content: flex-end; margin-top: 2px; padding-inline: 9px; }
+@media (max-width: 520px) { .pi-user-message { max-width: 96%; } :deep(.pi-row) { gap: 4px; padding-inline: 4px; } .pi-process-count { font-size: 10px; } }
+.runtime-card {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 10px;
+  background: var(--jb-panel);
+  color: var(--jb-text);
+}
+.runtime-card--question { border-inline-start: 3px solid var(--el-color-primary); }
+.runtime-header, .runtime-notice { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.runtime-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border-radius: 9px;
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.runtime-icon svg { width: 17px; height: 17px; }
+.runtime-heading { display: grid; gap: 2px; min-width: 0; }
+.runtime-heading small, .runtime-meta, .runtime-answer small { color: var(--el-text-color-secondary); }
+.runtime-title, .runtime-notice span { overflow-wrap: anywhere; }
+.runtime-title { font-size: 14px; color: var(--el-text-color-primary); }
+.runtime-status, .runtime-receipt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.runtime-status {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color);
+}
+.runtime-status[data-state='waiting'], .runtime-status[data-state='running'] {
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
+}
+.runtime-status[data-state='completed'], .runtime-status[data-state='answered'], .runtime-receipt { color: var(--el-color-success-dark-2); }
+.runtime-status[data-state='completed'], .runtime-status[data-state='answered'] { background: var(--el-color-success-light-9); }
+.runtime-status[data-state='failed'] { color: var(--el-color-danger-dark-2); background: var(--el-color-danger-light-9); }
+.runtime-status svg, .runtime-receipt svg, .runtime-notice svg { width: 13px; height: 13px; flex: 0 0 auto; }
+.runtime-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.runtime-actions :deep(.el-button) { margin: 0; max-width: 100%; min-height: 26px; height: auto; }
+.runtime-actions :deep(.el-button > span) { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+.runtime-actions .runtime-secondary { margin-inline-start: auto; }
+.runtime-footer { padding-top: 9px; border-top: 1px solid var(--el-border-color-lighter); }
+.runtime-text, .runtime-output { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.runtime-answer, .runtime-result { border-radius: 7px; background: var(--el-fill-color-light); }
+.runtime-answer { display: grid; gap: 4px; padding: 9px 11px; }
+.runtime-result summary { padding: 8px 10px; cursor: pointer; font-size: 12px; }
+.runtime-output { max-height: 300px; overflow: auto; padding: 9px 10px; border-top: 1px solid var(--el-border-color-lighter); font-size: 12px; }
+.runtime-id { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--el-text-color-secondary); font-size: 11px; }
+.runtime-notice { padding: 5px 0; color: var(--el-text-color-secondary); font-size: 12px; }
 .conversation-timeline {
   display: flex;
   flex-direction: column;
@@ -973,14 +1248,13 @@ function toolResult(event) {
 }
 .user-message {
   box-sizing: border-box;
-  width: fit-content;
-  max-width: 95%;
-  border: 1px solid var(--soft-border);
-  border-radius: 9px 9px 3px 9px;
-  background: color-mix(in srgb, var(--jb-accent) 12%, var(--jb-panel));
-  padding: 10px 12px;
+  width: max-content;
+  max-width: min(86%, 580px);
+  border-radius: 14px 14px 4px 14px;
+  background: color-mix(in srgb, var(--jb-text) 8%, transparent);
+  padding: 10px 14px;
   color: var(--jb-text);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1000,35 +1274,17 @@ function toolResult(event) {
   font-size: 11px;
   line-height: 1.3;
 }
-.assistant-timeline { box-sizing: border-box; width: 95%; max-width: 95%; min-width: 0; padding: 0; }
-.timeline-track {
-  position: relative;
-  min-width: 0;
-  max-width: 100%;
-  display: grid;
-  gap: 0;
-  margin-top: 8px;
-  padding: 0;
-}
-.timeline-track::before {
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 8px;
-  z-index: 0;
-  width: 2px;
-  border-radius: 999px;
-  background: var(--jb-accent);
-  box-shadow: 0 0 10px color-mix(in srgb, var(--jb-accent) 75%, transparent);
-  content: '';
-}
+.assistant-timeline { box-sizing: border-box; width: 100%; min-width: 0; }
+.timeline-track { display: grid; gap: 5px; min-width: 0; }
 .timeline-event-row {
   position: relative;
   max-width: 100%;
   min-width: 0;
-  padding: 0 0 10px 28px;
+  padding: 0 0 4px 24px;
   color: var(--jb-text);
 }
+.timeline-event-row:is(.event-kind-model_reply, .event-kind-model_reasoning, .event-kind-tool_call) { padding-inline-start: 0; }
+.event-kind-model_reply .markdown-timeline-marker { display: none; }
 .timeline-append-event {
   display: flex;
   flex-direction: column;
@@ -1169,8 +1425,33 @@ function toolResult(event) {
   user-select: text;
   -webkit-user-select: text;
 }
-.tool-event.status-running summary { color: #d97706; }
-.tool-event.status-completed summary { color: #16a34a; }
+.tool-event > summary, .reasoning-event > summary {
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  min-height: 25px;
+  padding: 3px 6px;
+  border-radius: 5px;
+}
+:is(.tool-event, .reasoning-event) > summary .timeline-icon {
+  position: static;
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  box-shadow: none;
+  background: transparent;
+}
+.activity-title, .activity-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-title { color: var(--jb-text); }
+.activity-preview { opacity: .8; font-size: 12px; }
+.reasoning-event[open] .activity-preview { display: none; }
+.activity-caret, .activity-state { flex: none; }
+.activity-state.is-failed { color: var(--el-color-danger); }
+:is(.tool-event, .reasoning-event)[open] > summary .activity-caret { transform: rotate(90deg); }
+:is(.tool-event, .reasoning-event) > summary:hover,
+:is(.tool-event, .reasoning-event) > summary:focus-visible { background: var(--el-fill-color-light); color: var(--jb-text); }
+.tool-event.status-running summary { color: var(--jb-muted); }
+.tool-event.status-completed summary { color: var(--jb-muted); }
 .tool-event.status-failed summary { color: #dc2626; }
 .tool-event.status-cancelled summary { color: var(--jb-muted); }
 .tool-event-detail {
@@ -1355,25 +1636,12 @@ function toolResult(event) {
 .model-reply-event {
   min-width: 0;
 }
-.model-reply-body {
-  min-width: 0;
-  max-width: 100%;
-}
-.model-reply-body { min-width: 0; max-width: 100%; color: var(--jb-text); font-size: 13px; line-height: 1.65; }
+.model-reply-body { min-width: 0; max-width: 100%; color: var(--jb-text); font-size: 14px; line-height: 1.65; }
 .model-reply-body .markdown-body { margin: 0; }
-.model-reply-body .markdown-body > :first-child {
-  margin-top: 0;
-  line-height: 18px;
-}
+.model-reply-body .markdown-body > :first-child { margin-top: 0; }
 .markdown-event-row { min-height: 18px; }
 
-.model-reply-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 8px;
-  border-top: 1px solid var(--soft-border);
-  padding-top: 5px;
-}
+.model-reply-actions { display: flex; justify-content: flex-start; margin-top: 5px; }
 .model-reply-action-right { display: inline-flex; gap: 4px; }
 .event-time {
   display: block;

@@ -26,7 +26,7 @@ class CompactionTranscriptSupportTest {
             <modified-files>
             b.kt
             </modified-files>""".trimIndent()
-        val summary = CompactionTranscriptSupport.mergeAutomaticSummary("new digest", before, checkpoint)
+        val summary = CompactionTranscriptSupport.mergeSummary("new digest", before, checkpoint)
         assertEquals("new digest\n\n<read-files>\na.kt  offset=100  truncated=no\n</read-files>\n\n<modified-files>\nc.kt\nb.kt\n</modified-files>", summary)
     }
 

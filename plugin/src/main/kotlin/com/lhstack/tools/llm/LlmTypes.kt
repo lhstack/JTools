@@ -324,6 +324,9 @@ data class ToolDefinition(
 interface ToolDyn {
     fun definition(prompt: String): ToolDefinition
 
+    /** 批次中存在此工具时，只执行第一个独占调用。 */
+    val exclusiveInBatch: Boolean get() = false
+
     fun callJsonBlocking(args: JsonElement): JsonElement
 
     fun executeBlocking(args: JsonElement): ToolExecutionResult =
@@ -348,13 +351,16 @@ data class ToolExecutionResult(
     val resources: List<ToolResource> = emptyList(),
     val status: ToolExecutionStatus = ToolExecutionStatus.COMPLETED,
     val text: String = com.lhstack.tools.llm.provider.ToolResultText.render(result),
+    val pauseTurn: Boolean = false,
 )
+
 
 data class ToolResource(val identity: String, val content: List<UserContent>)
 
 data class ToolExecutionBatch(
     val currentMessages: List<Message>,
     val historyMessages: List<Message>,
+    val pauseTurn: Boolean = false,
 )
 
 // ---------------- Usage ----------------

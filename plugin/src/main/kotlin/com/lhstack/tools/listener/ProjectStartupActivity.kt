@@ -6,6 +6,7 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.startup.StartupActivity
+import com.lhstack.tools.agent.coding.MessageProcessor
 import com.lhstack.tools.exception.PluginException
 import com.lhstack.tools.ext.*
 import com.lhstack.tools.plugins.PluginType
@@ -14,6 +15,7 @@ import com.lhstack.tools.plugins.pluginManager
 class ProjectStartupActivity : StartupActivity, ProjectActivity, DumbAware {
 
     override fun runActivity(project: Project) {
+        MessageProcessor.workspaceOpened()
         ApplicationManager.getApplication().invokeLater {
             this.pluginManager().plugins { pluginInfo, plugin ->
                 try {

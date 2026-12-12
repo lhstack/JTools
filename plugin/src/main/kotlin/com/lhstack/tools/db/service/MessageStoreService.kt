@@ -66,12 +66,19 @@ object MessageStoreService {
         attachments: List<Long>,
         executionConfig: JsonObject,
     ): CreatedMessageTask = AgentDatabase.execute { session ->
+        createMessageTask(session, sessionId, turnId, content, attachments, executionConfig)
+    }
+
+    internal fun createMessageTask(
+        session: SqlSession, sessionId: Long, turnId: String, content: String,
+        attachments: List<Long>, executionConfig: JsonObject, deferWhileCompacting: Boolean = false,
+    ): CreatedMessageTask {
         require(turnId.isNotBlank()) { "Turn ID 不能为空" }
         require(content.isNotBlank() || attachments.isNotEmpty()) { "消息内容和附件不能同时为空" }
         val sessionEntity = session.getMapper(ChatSessionMapper::class.java).selectById(sessionId)
             ?: throw IllegalArgumentException("消息会话 `$sessionId` 不存在")
         MessageSessionKind.from(sessionEntity.sessionType)
-        require(runningCompactionId(session, sessionId) == null) { "上下文正在压缩，请等待压缩结果" }
+        require(deferWhileCompacting || runningCompactionId(session, sessionId) == null) { "上下文正在压缩，请等待压缩结果" }
         require(attachments.isEmpty() || countAttachments(session, sessionId, attachments) == attachments.size.toLong()) {
             "消息包含无效附件"
         }
@@ -84,34 +91,57 @@ object MessageStoreService {
         }
         session.getMapper(MessageProcessingTaskMapper::class.java).insert(entity)
         val taskId = entity.id ?: throw IllegalStateException("message_processing_tasks 写入后未获得 id")
-        CreatedMessageTask(sessionId, turnId, taskId)
+        return CreatedMessageTask(sessionId, turnId, taskId)
     }
 
-    fun pendingMessageTasks(limit: Int = 5): List<PendingMessageTask> = AgentDatabase.execute { session ->
+    fun pendingMessageTasks(limit: Int, openWorkspaces: Collection<String>): List<PendingMessageTask> =
+        AgentDatabase.execute { pendingMessageTasks(it, limit, openWorkspaces) }
+
+    internal fun pendingMessageTasks(
+        session: SqlSession,
+        limit: Int = 5,
+        openWorkspaces: Collection<String>? = null,
+    ): List<PendingMessageTask> {
         require(limit in 1..100) { "任务分页 limit 必须在 1..=100" }
+        if (openWorkspaces?.isEmpty() == true) return emptyList()
+        val workspacePredicate = if (openWorkspaces == null) "" else
+            "and json_extract(s.config, '$.cwd') in (select value from json_each(?))"
         val connection = session.connection
         val sql = """
             select t.id,t.session_id,t.turn_id,s.session_type,t.execution_config,t.status
             from message_processing_tasks t
             join message_sessions s on s.id=t.session_id
             where t.status in ('pending','processing')
+              $workspacePredicate
               and not exists (
                   select 1 from message_processing_tasks active
                   where active.session_id=t.session_id
                     and active.status='processing'
                     and t.status='pending'
               )
+              and not exists (select 1 from context_compactions c where c.session_id=t.session_id and c.status='running')
+              and (t.status='processing' or json_type(t.execution_config, '$._background_result') is null
+                   or not exists (select 1 from message_events q where q.session_id=t.session_id
+                                  and q.event_type='user_question' and q.status='running'))
               and not exists (
                   select 1 from message_processing_tasks earlier
                   where earlier.session_id=t.session_id
                     and earlier.status='pending'
-                    and earlier.id < t.id
                     and t.status='pending'
+                    and (
+                        (earlier.id < t.id and json_type(earlier.execution_config, '$._background_result') is null)
+                        or (json_type(t.execution_config, '$._background_result') is not null
+                            and (earlier.id < t.id or json_type(earlier.execution_config, '$._question_id') is not null
+                                 or json_type(earlier.execution_config, '$._question_answers') is not null))
+                    )
               )
             order by t.id limit ?
         """.trimIndent()
-        connection.prepareStatement(sql).use { statement ->
-            statement.setInt(1, limit)
+        return connection.prepareStatement(sql).use { statement ->
+            if (openWorkspaces != null) {
+                statement.setString(1, JsonArray().apply { openWorkspaces.forEach { add(it) } }.toString())
+            }
+            statement.setInt(if (openWorkspaces == null) 1 else 2, limit)
             statement.executeQuery().use { rows ->
                 val tasks = mutableListOf<PendingMessageTask>()
                 while (rows.next()) {
@@ -141,10 +171,12 @@ object MessageStoreService {
         }
     }
 
-    fun claimMessageTask(id: Long): Boolean = AgentDatabase.execute { session ->
+    fun claimMessageTask(id: Long): Boolean = AgentDatabase.execute { claimMessageTask(it, id) }
+
+    internal fun claimMessageTask(session: SqlSession, id: Long): Boolean {
         val mapper = session.getMapper(MessageProcessingTaskMapper::class.java)
-        val task = mapper.selectById(id) ?: return@execute false
-        if (task.status != MessageTaskStatus.PENDING.value) return@execute false
+        val task = mapper.selectById(id) ?: return false
+        if (task.status != MessageTaskStatus.PENDING.value) return false
         val config = JsonParser.parseString(task.executionConfig).asJsonObject
         val message = config.get("_message")?.takeIf { it.isJsonObject }?.asJsonObject
             ?: throw IllegalStateException("消息任务缺少待消费消息")
@@ -152,12 +184,23 @@ object MessageStoreService {
         val attachments = message.get("attachments")?.takeIf { it.isJsonArray }?.asJsonArray
             ?.mapNotNull { it.takeIf { item -> item.isJsonPrimitive }?.asLong } ?: emptyList()
         val attachmentItems = message.get("attachment_items") ?: JsonArray()
+        val background = config.getAsJsonObject("_background_result")
+        if (mapper.selectCount(QueryWrapper<MessageProcessingTaskEntity>().eq("session_id", task.sessionId)
+                .eq("status", MessageTaskStatus.PROCESSING.value)) > 0L) return false
+        if (runningCompactionId(session, task.sessionId) != null) return false
+        if (background != null && session.getMapper(MessageEventMapper::class.java)
+                .selectCount(waitingQuestions(task.sessionId)) > 0L) return false
+        val eventType = if (background == null) MessageEventType.USER_MESSAGE else MessageEventType.RUNTIME_DELIVERY
         val context = eventContextWithTokenBudget(
             session,
             task.sessionId,
-            MessageEventType.USER_MESSAGE,
-            JsonObject().apply {
+            eventType,
+            background ?: JsonObject().apply {
                 addProperty("content", content)
+                config.get("_question_id")?.let { add("question_id", it) }
+                config.get("_question_outcome")?.let { add("question_outcome", it) }
+                config.get("_question_text")?.let { add("question", it) }
+                config.get("_question_answers")?.let { add("question_answers", it) }
                 add("attachments", jsonArrayOf(attachments))
                 add("attachment_items", attachmentItems)
             },
@@ -168,7 +211,7 @@ object MessageStoreService {
                 sessionId = task.sessionId,
                 turnId = task.turnId,
                 status = MessageEventStatus.COMPLETED,
-                eventType = MessageEventType.USER_MESSAGE,
+                eventType = eventType,
                 eventId = "1",
                 summary = MessageEventSupport.summary(content),
                 context = context,
@@ -177,10 +220,13 @@ object MessageStoreService {
         task.status = MessageTaskStatus.PROCESSING.value
         task.claimedAt = nowText()
         task.error = null
-        mapper.updateById(task) == 1
+        return mapper.updateById(task) == 1
     }
 
-    fun finishMessageTask(id: Long, status: MessageTaskStatus, error: String?): Boolean = AgentDatabase.execute { session ->
+    fun finishMessageTask(id: Long, status: MessageTaskStatus, error: String?): Boolean =
+        AgentDatabase.execute { finishMessageTask(it, id, status, error) }
+
+    internal fun finishMessageTask(session: SqlSession, id: Long, status: MessageTaskStatus, error: String? = null): Boolean {
         require(status.isTerminal()) { "任务必须转换到终态" }
         val mapper = session.getMapper(MessageProcessingTaskMapper::class.java)
         val changed = mapper.update(
@@ -192,10 +238,22 @@ object MessageStoreService {
                 .set("error", error)
                 .set("completed_at", nowText()),
         )
-        if (changed == 1) return@execute true
-        val current = mapper.selectById(id)?.status
-            ?.let(MessageTaskStatus::from)
-        if (current?.isTerminal() == true) return@execute false
+        if (changed == 1) {
+            if (status == MessageTaskStatus.COMPLETED) {
+                val task = mapper.selectById(id)
+                backgroundEventForDelivery(session, task.sessionId, task.turnId)?.let { event ->
+                    event.context = parseObject(event.context).apply {
+                        addProperty("delivery_status", "acknowledged")
+                        addProperty("delivery_turn_id", task.turnId)
+                    }.toString()
+                    event.revision += 1
+                    check(session.getMapper(MessageEventMapper::class.java).updateById(event) == 1) { "后台交付回执更新失败" }
+                }
+            }
+            return true
+        }
+        val current = mapper.selectById(id)?.status?.let(MessageTaskStatus::from)
+        if (current?.isTerminal() == true) return false
         throw IllegalStateException("任务不存在或不在 processing 状态")
     }
 
@@ -231,7 +289,9 @@ object MessageStoreService {
         MessageTaskStatus.from(task.status)
     }
 
-    fun recoverMessageTasks(): Int = AgentDatabase.execute { session ->
+    fun recoverMessageTasks(): Int = AgentDatabase.execute(::recoverMessageTasks)
+
+    internal fun recoverMessageTasks(session: SqlSession): Int {
         recoverContextCompactions(session)
         recoverAutoCompactionEvents(session)
         val appendMapper = session.getMapper(MessageAppendItemMapper::class.java)
@@ -244,6 +304,20 @@ object MessageStoreService {
             appendMapper.updateById(item)
         }
         val eventMapper = session.getMapper(MessageEventMapper::class.java)
+        eventMapper.selectList(QueryWrapper<MessageEventEntity>().eq("event_type", "background_task")
+            .eq("status", "running")).forEach { event ->
+            finishBackground(session, requireNotNull(event.id), MessageEventStatus.FAILED, JsonObject().apply {
+                addProperty("error", MessageEventSupport.RESTART_TOOL_REASON)
+                addProperty("interrupted", true)
+            })
+        }
+        eventMapper.selectList(QueryWrapper<MessageEventEntity>().eq("event_type", "subagent")
+            .eq("status", "running")).forEach { event ->
+            event.status = "failed"
+            event.context = parseObject(event.context).apply { addProperty("error", MessageEventSupport.RESTART_TOOL_REASON) }.toString()
+            event.revision += 1
+            eventMapper.updateById(event)
+        }
         eventMapper.selectList(
             QueryWrapper<MessageEventEntity>()
                 .eq("event_type", MessageEventType.TOOL_CALL.value)
@@ -272,19 +346,29 @@ object MessageStoreService {
             event.revision += 1
             eventMapper.updateById(event)
         }
-        session.getMapper(MessageProcessingTaskMapper::class.java).selectCount(
-            QueryWrapper<MessageProcessingTaskEntity>().eq("status", MessageTaskStatus.PROCESSING.value),
-        ).toInt()
+        val tasks = session.getMapper(MessageProcessingTaskMapper::class.java)
+        val pausedTurns = eventMapper.selectList(QueryWrapper<MessageEventEntity>()
+            .eq("event_type", MessageEventType.USER_QUESTION.value)
+            .`in`("status", MessageEventStatus.RUNNING.value, MessageEventStatus.COMPLETED.value))
+        pausedTurns.forEach { question ->
+            tasks.update(null, UpdateWrapper<MessageProcessingTaskEntity>()
+                .eq("session_id", question.sessionId).eq("turn_id", question.turnId)
+                .eq("status", MessageTaskStatus.PROCESSING.value)
+                .set("status", MessageTaskStatus.COMPLETED.value).set("completed_at", nowText()))
+        }
+        return tasks.selectCount(QueryWrapper<MessageProcessingTaskEntity>()
+            .eq("status", MessageTaskStatus.PROCESSING.value)).toInt()
     }
 
-    fun processingTurnId(sessionId: Long): String? = AgentDatabase.execute { session ->
+    fun processingTurnId(sessionId: Long): String? = AgentDatabase.execute { processingTurnId(it, sessionId) }
+
+    private fun processingTurnId(session: SqlSession, sessionId: Long): String? =
         session.getMapper(MessageProcessingTaskMapper::class.java).selectOne(
             QueryWrapper<MessageProcessingTaskEntity>()
                 .eq("session_id", sessionId)
                 .eq("status", MessageTaskStatus.PROCESSING.value)
                 .last("limit 1"),
         )?.turnId
-    }
 
     fun enqueueAppendItem(sessionId: Long, turnId: String, content: String, attachments: List<Long>): Long =
         AgentDatabase.execute { session ->
@@ -318,48 +402,34 @@ object MessageStoreService {
         }
 
     fun claimAppendItems(sessionId: Long, turnId: String, sealIfEmpty: Boolean): List<ClaimedAppendItem> =
-        AgentDatabase.execute { session ->
-            val mapper = session.getMapper(MessageAppendItemMapper::class.java)
-            val pending = mapper.selectList(
-                QueryWrapper<MessageAppendItemEntity>()
-                    .eq("session_id", sessionId)
-                    .eq("turn_id", turnId)
-                    .eq("status", MessageAppendStatus.PENDING.value)
-                    .orderByAsc("sequence", "id"),
-            )
-            if (pending.isEmpty()) {
-                if (sealIfEmpty) {
-                    val taskMapper = session.getMapper(MessageProcessingTaskMapper::class.java)
-                    val changed = taskMapper.update(
-                        null,
-                        UpdateWrapper<MessageProcessingTaskEntity>()
-                            .eq("session_id", sessionId)
-                            .eq("turn_id", turnId)
-                            .eq("status", MessageTaskStatus.PROCESSING.value)
-                            .set("status", MessageTaskStatus.COMPLETED.value)
-                            .set("error", null)
-                            .set("completed_at", nowText()),
-                    )
-                    if (changed == 0) {
-                        val current = taskMapper.selectOne(
-                            QueryWrapper<MessageProcessingTaskEntity>()
-                                .eq("session_id", sessionId)
-                                .eq("turn_id", turnId)
-                        )?.status?.let(MessageTaskStatus::from)
-                        if (current == null || !current.isTerminal()) {
-                            throw IllegalStateException("任务不存在或不在 processing 状态")
-                        }
-                    }
-                }
-                return@execute emptyList()
+        AgentDatabase.execute { claimAppendItems(it, sessionId, turnId, sealIfEmpty) }
+
+    internal fun claimAppendItems(session: SqlSession, sessionId: Long, turnId: String, sealIfEmpty: Boolean): List<ClaimedAppendItem> {
+        val mapper = session.getMapper(MessageAppendItemMapper::class.java)
+        val pending = mapper.selectList(
+            QueryWrapper<MessageAppendItemEntity>()
+                .eq("session_id", sessionId)
+                .eq("turn_id", turnId)
+                .eq("status", MessageAppendStatus.PENDING.value)
+                .orderByAsc("sequence", "id"),
+        )
+        if (pending.isEmpty()) {
+            if (sealIfEmpty) {
+                val task = session.getMapper(MessageProcessingTaskMapper::class.java).selectOne(
+                    QueryWrapper<MessageProcessingTaskEntity>().eq("session_id", sessionId).eq("turn_id", turnId),
+                ) ?: throw IllegalStateException("任务不存在或不在 processing 状态")
+                // 原子关闭追加入口，同时走正常完成路径写入后台交付回执。
+                finishMessageTask(session, requireNotNull(task.id), MessageTaskStatus.COMPLETED)
             }
-            pending.map { item ->
-                item.status = MessageAppendStatus.CLAIMED.value
-                item.claimedAt = nowText()
-                mapper.updateById(item)
-                ClaimedAppendItem(item.id!!, item.content, parseLongArray(item.attachments))
-            }
+            return emptyList()
         }
+        return pending.map { item ->
+            item.status = MessageAppendStatus.CLAIMED.value
+            item.claimedAt = nowText()
+            mapper.updateById(item)
+            ClaimedAppendItem(item.id!!, item.content, parseLongArray(item.attachments))
+        }
+    }
 
     fun createClaimedAppendEvent(
         sessionId: Long,
@@ -428,7 +498,173 @@ object MessageStoreService {
         }
     }
 
+    private fun waitingQuestions(sessionId: Long) = QueryWrapper<MessageEventEntity>().eq("session_id", sessionId)
+        .eq("event_type", MessageEventType.USER_QUESTION.value).eq("status", MessageEventStatus.RUNNING.value)
+
+    fun registerQuestion(sessionId: Long, turnId: String, question: String, options: List<String>): Long =
+        AgentDatabase.execute { registerQuestion(it, sessionId, turnId, question, options) }
+
+    internal fun registerQuestion(session: SqlSession, sessionId: Long, turnId: String, question: String, options: List<String>): Long {
+        requireActiveTurn(session, sessionId, turnId)
+        val questionId = UUID.randomUUID().toString()
+        return insertEvent(session, NewMessageEvent(sessionId = sessionId, turnId = turnId,
+            status = MessageEventStatus.RUNNING, eventType = MessageEventType.USER_QUESTION,
+            eventId = questionId, summary = MessageEventSupport.summary(question), context = JsonObject().apply {
+                addProperty("question_id", questionId)
+                addProperty("question", question)
+                add("options", JsonArray().apply { options.forEach(::add) })
+                addProperty("outcome", "waiting")
+            }))
+    }
+
+    data class QuestionAnswer(val eventId: Long, val text: String?, val skip: Boolean)
+
+    fun answerQuestions(sessionId: Long, turnId: String, answers: List<QuestionAnswer>): CreatedMessageTask =
+        AgentDatabase.execute { answerQuestions(it, sessionId, turnId, answers) }
+
+    internal fun answerQuestions(session: SqlSession, sessionId: Long, turnId: String, answers: List<QuestionAnswer>): CreatedMessageTask {
+        // ask_user pauses after its tool batch, so the source turn identifies the pending batch.
+        check(processingTurnId(session, sessionId) != turnId) { "提问仍在生成，请稍后提交" }
+        val mapper = session.getMapper(MessageEventMapper::class.java)
+        val pending = mapper.selectList(waitingQuestions(sessionId).eq("turn_id", turnId).orderByAsc("id"))
+        check(pending.isNotEmpty()) { "问题已处理或不属于当前会话" }
+        val byId = answers.associateBy { it.eventId }
+        require(answers.size == pending.size && byId.keys == pending.map { it.id }.toSet()) { "请为这一批的每个问题填写答复或选择跳过" }
+        val replies = pending.map { event ->
+            val answer = byId.getValue(requireNotNull(event.id))
+            val text = answer.text?.trim().orEmpty()
+            require(if (answer.skip) text.isEmpty() else text.isNotEmpty() && text.length <= 8000) { "答复无效" }
+            JsonObject().apply {
+                addProperty("question_id", event.eventId)
+                add("question", parseObject(event.context).get("question"))
+                addProperty("question_outcome", if (answer.skip) "skipped" else "answered")
+                addProperty("content", text)
+            }
+        }
+        pending.zip(replies).forEach { (event, reply) ->
+            event.context = parseObject(event.context).apply {
+                add("outcome", reply.get("question_outcome"))
+                if (reply.get("question_outcome").asString == "answered") add("answer", reply.get("content"))
+            }.toString()
+            event.status = MessageEventStatus.COMPLETED.value
+            event.revision += 1
+            check(mapper.updateById(event) == 1)
+        }
+        val batch = JsonArray().apply { replies.forEach(::add) }
+        return createMessageTask(session, sessionId, UUID.randomUUID().toString(), "提问答复（${replies.size} 项）",
+            emptyList(), JsonObject().apply {
+                add("_question_answers", batch)
+                sourcePromptId(session, sessionId, turnId)?.let { add("prompt_id", it) }
+                addProperty("_source_turn_id", turnId)
+            }, deferWhileCompacting = true)
+    }
+
+    fun backgroundEventIdForDelivery(sessionId: Long, turnId: String): Long? = AgentDatabase.execute { session ->
+        backgroundEventForDelivery(session, sessionId, turnId)?.id
+    }
+
+    private fun backgroundEventForDelivery(session: SqlSession, sessionId: Long, turnId: String): MessageEventEntity? {
+        val runId = turnId.takeIf { it.startsWith("background-") }?.removePrefix("background-") ?: return null
+        return session.getMapper(MessageEventMapper::class.java).selectOne(QueryWrapper<MessageEventEntity>()
+            .eq("session_id", sessionId).eq("event_type", MessageEventType.BACKGROUND_TASK.value).eq("event_id", runId))
+    }
+
+    fun cancelQuestions(sessionId: Long, turnId: String? = null, eventId: Long? = null): List<Long> =
+        AgentDatabase.execute { cancelQuestions(it, sessionId, turnId, eventId) }
+
+    internal fun cancelQuestions(session: SqlSession, sessionId: Long, turnId: String? = null, eventId: Long? = null): List<Long> {
+        val mapper = session.getMapper(MessageEventMapper::class.java)
+        return mapper.selectList(waitingQuestions(sessionId).eq(turnId != null, "turn_id", turnId).eq(eventId != null, "id", eventId))
+            .mapNotNull { event ->
+                event.status = "cancelled"
+                event.context = parseObject(event.context).apply { addProperty("outcome", "cancelled") }.toString()
+                event.revision += 1
+                mapper.updateById(event)
+                event.id
+            }
+    }
+
+    fun registerBackground(sessionId: Long, turnId: String, runId: String, kind: String, title: String): Long =
+        AgentDatabase.execute { registerBackground(it, sessionId, turnId, runId, kind, title) }
+
+    internal fun registerBackground(session: SqlSession, sessionId: Long, turnId: String, runId: String, kind: String, title: String): Long {
+        requireActiveTurn(session, sessionId, turnId)
+        val count = session.getMapper(MessageEventMapper::class.java).selectCount(QueryWrapper<MessageEventEntity>()
+            .eq("session_id", sessionId).eq("event_type", "background_task").eq("status", "running"))
+        require(count < 8L) { "每个会话最多同时运行 8 个后台任务" }
+        return insertEvent(session, NewMessageEvent(sessionId = sessionId, turnId = turnId,
+            status = MessageEventStatus.RUNNING, eventType = MessageEventType.BACKGROUND_TASK,
+            eventId = runId, summary = title, context = JsonObject().apply {
+                addProperty(if (kind == "subagent") "run_id" else "task_id", runId)
+                addProperty("kind", kind)
+                addProperty("title", title)
+            }))
+    }
+
+    fun finishBackground(eventId: Long, status: MessageEventStatus, result: JsonObject) = AgentDatabase.execute { session ->
+        finishBackground(session, eventId, status, result)
+    }
+
+    internal fun finishBackground(session: SqlSession, eventId: Long, status: MessageEventStatus, result: JsonObject): Boolean {
+        require(status != MessageEventStatus.RUNNING)
+        val mapper = session.getMapper(MessageEventMapper::class.java)
+        val event = mapper.selectById(eventId) ?: return false
+        if (event.eventType != "background_task" || event.status != "running") return false
+        val context = parseObject(event.context).apply {
+            addProperty("status", status.value)
+            addProperty("source_turn_id", event.turnId)
+            add("result", result)
+        }
+        event.status = status.value
+        event.context = context.toString()
+        event.revision += 1
+        check(mapper.updateById(event) == 1)
+        createMessageTask(session, event.sessionId, "background-${event.eventId}", "后台任务结果：${event.summary}",
+            emptyList(), JsonObject().apply {
+                add("_background_result", context)
+                sourcePromptId(session, event.sessionId, event.turnId)?.let { add("prompt_id", it) }
+                addProperty("_source_turn_id", event.turnId)
+            }, deferWhileCompacting = true)
+        return true
+    }
+
+    private fun sourcePromptId(session: SqlSession, sessionId: Long, turnId: String): JsonElement? =
+        session.getMapper(MessageProcessingTaskMapper::class.java).selectOne(QueryWrapper<MessageProcessingTaskEntity>()
+            .eq("session_id", sessionId).eq("turn_id", turnId))?.let { parseObject(it.executionConfig).get("prompt_id") }
+
+    private fun requireActiveTurn(session: SqlSession, sessionId: Long, turnId: String) {
+        check(session.getMapper(MessageProcessingTaskMapper::class.java).selectCount(QueryWrapper<MessageProcessingTaskEntity>()
+            .eq("session_id", sessionId).eq("turn_id", turnId).eq("status", "processing")) == 1L) {
+            "会话轮次已结束或删除"
+        }
+    }
+
+    fun updateSubagentResult(eventId: Long, status: MessageEventStatus, result: JsonObject, error: String?): Boolean =
+        AgentDatabase.execute { session ->
+            val mapper = session.getMapper(MessageEventMapper::class.java)
+            val event = mapper.selectById(eventId) ?: return@execute false
+            if (event.eventType != MessageEventType.SUBAGENT.value || event.status != MessageEventStatus.RUNNING.value) return@execute false
+            event.status = status.value
+            event.context = parseObject(event.context).apply {
+                add("result", result)
+                error?.let { addProperty("error", it) }
+            }.toString()
+            event.revision += 1
+            mapper.updateById(event) == 1
+        }
+
     fun upsertMessageEvent(event: NewMessageEvent): Long = AgentDatabase.execute { session ->
+        insertEvent(session, event)
+    }
+
+    fun startSubagentEvent(event: NewMessageEvent, backgroundEventId: Long?): Long = AgentDatabase.execute { session ->
+        if (backgroundEventId == null) requireActiveTurn(session, event.sessionId, event.turnId)
+        else {
+            val background = session.getMapper(MessageEventMapper::class.java).selectById(backgroundEventId)
+            if (background?.sessionId != event.sessionId || background?.turnId != event.turnId || background.status != "running") {
+                throw com.lhstack.tools.agent.model.http.ModelRequestCancelledException()
+            }
+        }
         insertEvent(session, event)
     }
 
@@ -526,21 +762,23 @@ object MessageStoreService {
         parentEventId: Long?,
     ) = AgentDatabase.execute { session ->
         val mapper = session.getMapper(MessageEventMapper::class.java)
-        mapper.selectList(
+        val changed = mapper.selectList(
             QueryWrapper<MessageEventEntity>()
                 .eq("session_id", sessionId)
                 .eq("turn_id", turnId)
                 .eq("status", MessageEventStatus.RUNNING.value),
-        ).filter { it.parentEventId == parentEventId }.forEach { event ->
+        ).filter { it.parentEventId == parentEventId }.map { event ->
             val context = parseObject(event.context)
             context.addProperty("outcome", outcome)
             context.addProperty("streaming", false)
             event.status = status.value
             event.context = context.toString()
             event.revision += 1
-            mapper.updateById(event)
+            check(mapper.updateById(event) == 1)
+            requireNotNull(event.id)
         }
         touchSession(session, sessionId)
+        changed
     }
 
     fun upsertModelRetryEvent(
@@ -788,7 +1026,7 @@ object MessageStoreService {
             QueryWrapper<MessageEventEntity>()
                 .eq("session_id", sessionId)
                 .eq("turn_id", turnId)
-                .eq("event_type", MessageEventType.USER_MESSAGE.value)
+                .`in`("event_type", MessageEventType.USER_MESSAGE.value, MessageEventType.RUNTIME_DELIVERY.value)
                 .orderByAsc("id")
                 .last("limit 1"),
         )?.id
@@ -804,16 +1042,12 @@ object MessageStoreService {
             ).map { toRecord(it, includeContext) }
         }
 
-    fun assembledHistoryEvents(
+    internal fun assembledHistoryEvents(
         sessionId: Long,
-        currentTurnId: String,
-        contextWindow: Long? = null,
-        outputTokens: Long? = null,
+        currentTurnId: String? = null,
     ): List<MessageEventRecord> = AgentDatabase.execute { session ->
         val config = sessionConfig(session, sessionId)
         val snapshot = config.get("model_snapshot")?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
-        val ratio = historyTokenRatio(config)
-        reestimateHistoryEvents(session, sessionId, ratio)
         val maxRounds = config.get("max_history_rounds")?.takeIf { it.isJsonPrimitive }?.asLong?.takeIf { it > 0 }
         val toolRetention = snapshot.get("execution_params")
             ?.takeIf { it.isJsonObject }
@@ -821,33 +1055,34 @@ object MessageStoreService {
             ?.get("tool_call_retention_rounds")
             ?.takeIf { it.isJsonPrimitive }
             ?.asLong
-        val reserved = reservedContextTokens(session, sessionId, config)
-        val budget = contextWindow
-            ?.takeIf { it > 0 }
-            ?.let { window -> (window - (outputTokens ?: 0L) - reserved).coerceAtLeast(0L) }
-            ?: Long.MAX_VALUE
         session.getMapper(MessageEventMapper::class.java).selectContextHistoryEvents(
             sessionId,
             currentTurnId,
             maxRounds,
             toolRetention,
-            budget,
         ).map { toRecord(it, true) }
     }
 
-    fun messageContextStatus(sessionId: Long): JsonObject = AgentDatabase.execute { session ->
-        contextStatus(session, sessionId)
+    internal fun messageContextStatus(sessionId: Long, config: JsonObject): JsonObject = AgentDatabase.execute { session ->
+        val compactionId = runningCompactionId(session, sessionId)
+        JsonObject().apply {
+            addProperty("session_id", sessionId)
+            addProperty("session_type", "coding")
+            addProperty("compacted_through_event_id", compactedThroughEventId(config))
+            add("token_usage", com.lhstack.tools.llm.Usage.withoutAttribution(config.get("token_usage")?.takeIf { it.isJsonObject } ?: JsonObject()))
+            add("compaction_id", compactionId?.let { com.google.gson.JsonPrimitive(it) } ?: com.google.gson.JsonNull.INSTANCE)
+            addProperty("compaction_status", if (compactionId == null) "idle" else "running")
+            config.get("coding_compaction_summary")?.takeIf { it.isJsonPrimitive }?.let { add("compaction_summary", it) }
+        }
     }
 
     fun codingCompactionEvents(sessionId: Long): List<MessageEventRecord> = AgentDatabase.execute { session ->
-        val config = sessionConfig(session, sessionId)
-        reestimateHistoryEvents(session, sessionId, historyTokenRatio(config))
-        val boundary = compactedThroughEventId(config)
+        val boundary = compactedThroughEventId(sessionConfig(session, sessionId))
         session.getMapper(MessageEventMapper::class.java).selectList(
             QueryWrapper<MessageEventEntity>()
                 .eq("session_id", sessionId)
                 .gt("id", boundary)
-                .`in`("event_type", MessageEventType.USER_MESSAGE.value, MessageEventType.APPEND_MESSAGE.value, MessageEventType.MODEL_REPLY.value, MessageEventType.TOOL_CALL.value)
+                .`in`("event_type", MessageEventType.USER_MESSAGE.value, MessageEventType.APPEND_MESSAGE.value, MessageEventType.MODEL_REPLY.value, MessageEventType.TOOL_CALL.value, MessageEventType.RUNTIME_DELIVERY.value)
                 .apply("ifnull(parent_event_id, 0) = 0")
                 .orderByAsc("id"),
         ).map { toRecord(it, true) }.filterNot { it.eventType == MessageEventType.MODEL_REPLY && it.eventId == "final" }
@@ -861,7 +1096,7 @@ object MessageStoreService {
             QueryWrapper<MessageEventEntity>()
                 .eq("session_id", sessionId).gt("id", boundary).lt("id", first)
                 .`in`("event_type", MessageEventType.USER_MESSAGE.value, MessageEventType.APPEND_MESSAGE.value,
-                    MessageEventType.MODEL_REPLY.value, MessageEventType.TOOL_CALL.value)
+                    MessageEventType.MODEL_REPLY.value, MessageEventType.TOOL_CALL.value, MessageEventType.RUNTIME_DELIVERY.value)
                 .apply("ifnull(parent_event_id, 0) = 0").orderByAsc("id"),
         ).map { toRecord(it, true) }.filterNot { it.eventType == MessageEventType.MODEL_REPLY && it.eventId == "final" }
     }
@@ -869,7 +1104,7 @@ object MessageStoreService {
     private fun currentTurnFirstEventId(session: SqlSession, sessionId: Long, turnId: String): Long =
         session.getMapper(MessageEventMapper::class.java).selectOne(
             QueryWrapper<MessageEventEntity>().eq("session_id", sessionId).eq("turn_id", turnId)
-                .eq("event_type", MessageEventType.USER_MESSAGE.value).orderByAsc("id").last("limit 1"),
+                .`in`("event_type", MessageEventType.USER_MESSAGE.value, MessageEventType.RUNTIME_DELIVERY.value).orderByAsc("id").last("limit 1"),
         )?.id ?: error("当前 Coding 轮没有用户消息")
 
     fun startAutoCompaction(task: PendingMessageTask, before: Long, forced: Boolean): Long = AgentDatabase.execute { session ->
@@ -1134,20 +1369,28 @@ object MessageStoreService {
         Unit
     }
 
-    fun deleteMessageTurn(sessionId: Long, turnId: String): Boolean = AgentDatabase.execute { session ->
+    fun deleteMessageTurn(sessionId: Long, turnId: String): Boolean = AgentDatabase.execute { deleteMessageTurn(it, sessionId, turnId) }
+
+    internal fun deleteMessageTurn(session: SqlSession, sessionId: Long, turnId: String): Boolean {
         val eventMapper = session.getMapper(MessageEventMapper::class.java)
         val events = eventMapper.selectList(
             QueryWrapper<MessageEventEntity>().eq("session_id", sessionId).eq("turn_id", turnId),
         )
-        if (events.isEmpty()) return@execute false
+        if (events.isEmpty()) return false
         session.getMapper(MessageProcessingTaskMapper::class.java).delete(
             QueryWrapper<MessageProcessingTaskEntity>().eq("session_id", sessionId).eq("turn_id", turnId),
         )
         session.getMapper(MessageAppendItemMapper::class.java).delete(
             QueryWrapper<MessageAppendItemEntity>().eq("session_id", sessionId).eq("turn_id", turnId),
         )
+        session.getMapper(MessageProcessingTaskMapper::class.java).selectList(
+            QueryWrapper<MessageProcessingTaskEntity>().eq("session_id", sessionId)
+                .apply("json_extract(execution_config, '$._source_turn_id') = {0}", turnId),
+        ).filter { it.status == MessageTaskStatus.PENDING.value }.forEach { continuation ->
+            session.getMapper(MessageProcessingTaskMapper::class.java).deleteById(continuation.id)
+        }
         deleteMessageEventGraph(session, sessionId, turnId)
-        true
+        return true
     }
 
     private fun deleteMessageEventGraph(session: org.apache.ibatis.session.SqlSession, sessionId: Long, turnId: String? = null) {
@@ -1371,22 +1614,6 @@ object MessageStoreService {
         return ModelParams.configuredHistoryTokenRatio(snapshot?.get("execution_params"))
     }
 
-    private fun reestimateHistoryEvents(session: SqlSession, sessionId: Long, ratio: Double) {
-        val mapper = session.getMapper(MessageEventMapper::class.java)
-        mapper.selectList(QueryWrapper<MessageEventEntity>().eq("session_id", sessionId)).forEach { event ->
-            val normalized = MessageEventTokenSupport.reestimate(
-                context = parseObject(event.context),
-                eventType = event.eventType,
-                ratio = ratio,
-            )
-            val context = normalized.toString()
-            if (context == event.context) return@forEach
-            event.context = context
-            event.revision += 1
-            mapper.updateById(event)
-        }
-    }
-
     private fun taskExecutionConfig(
         session: SqlSession,
         sessionId: Long,
@@ -1514,58 +1741,6 @@ object MessageStoreService {
                 context = notice,
             ),
         )
-    }
-
-    private fun contextStatus(session: SqlSession, sessionId: Long): JsonObject {
-        val config = sessionConfig(session, sessionId)
-        val snapshot = config.get("model_snapshot")?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
-        val ratio = historyTokenRatio(config)
-        reestimateHistoryEvents(session, sessionId, ratio)
-        val contextWindow = snapshot.get("context_window")?.takeIf { it.isJsonPrimitive }?.asLong
-        val reservedTokens = reservedContextTokens(session, sessionId, config)
-        val historyTokens = remainingHistoryTokens(session, sessionId)
-        val estimatedTokens = historyTokens + reservedTokens
-        val percent = contextWindow?.takeIf { it > 0 }?.let { window ->
-            kotlin.math.round((estimatedTokens.toDouble() / window.toDouble()) * 10000.0) / 100.0
-        }
-        val compactionId = runningCompactionId(session, sessionId)
-        return JsonObject().apply {
-            addProperty("session_id", sessionId)
-            addProperty("session_type", "coding")
-            addProperty("estimated_tokens", estimatedTokens)
-            addProperty("history_tokens", historyTokens)
-            addProperty("reserved_tokens", reservedTokens)
-            if (contextWindow == null) add("context_window", com.google.gson.JsonNull.INSTANCE) else addProperty("context_window", contextWindow)
-            if (percent == null) add("percent", com.google.gson.JsonNull.INSTANCE) else addProperty("percent", percent)
-            addProperty("compacted_through_event_id", compactedThroughEventId(config))
-            add("token_usage", com.lhstack.tools.llm.Usage.withoutAttribution(config.get("token_usage")?.takeIf { it.isJsonObject } ?: JsonObject()))
-            if (compactionId == null) add("compaction_id", com.google.gson.JsonNull.INSTANCE) else addProperty("compaction_id", compactionId)
-            addProperty("compaction_status", if (compactionId == null) "idle" else "running")
-            config.get("coding_compaction_summary")?.takeIf { it.isJsonPrimitive }?.asString?.let { addProperty("compaction_summary", it) }
-        }
-    }
-
-    private fun remainingHistoryTokens(session: SqlSession, sessionId: Long): Long =
-        session.getMapper(MessageEventMapper::class.java).selectRemainingHistoryTokens(sessionId).coerceAtLeast(0L)
-
-    private fun reservedContextTokens(session: SqlSession, sessionId: Long, config: JsonObject): Long {
-        val environmentId = config.get("coding_environment_id")?.takeIf { it.isJsonPrimitive }?.asLong ?: return 0
-        val environment = session.getMapper(com.lhstack.tools.db.mapper.CodingEnvironmentMapper::class.java)
-            .selectById(environmentId)
-            ?.let(com.lhstack.tools.db.service.CodingEnvironmentService::toRecordForContext)
-            ?: return 0
-        val cwd = config.get("cwd")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
-        val promptId = config.get("prompt_id")?.takeIf { it.isJsonPrimitive }?.asLong
-        val summary = config.get("coding_compaction_summary")?.takeIf { it.isJsonPrimitive }?.asString
-        val preamble = com.lhstack.tools.agent.coding.CodingRuntimeSupport.preambleForContext(
-            environment = environment,
-            sessionId = sessionId,
-            cwd = cwd,
-            promptId = promptId,
-            compactionSummary = summary,
-        )
-        if (preamble.isBlank()) return 0
-        return MessageEventSupport.estimateHistoryTokens(preamble, historyTokenRatio(config))
     }
 
     private fun compactedThroughEventId(config: JsonObject): Long =

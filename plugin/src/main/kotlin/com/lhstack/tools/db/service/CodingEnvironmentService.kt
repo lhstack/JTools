@@ -76,7 +76,7 @@ object CodingEnvironmentService {
     private val gson = Gson()
 
     val contextKinds = listOf("user_profile", "coding_style", "workflow", "interaction")
-    val toolNames: List<String> = RuntimeTools.REGISTERED_BUILTIN_TOOL_NAMES.sorted()
+    val toolNames: List<String> = (RuntimeTools.REGISTERED_BUILTIN_TOOL_NAMES + setOf("ask_user", "run_background")).sorted()
 
     fun listEnabled(): List<CodingEnvironmentRecord> =
         AgentDatabase.execute { session ->
@@ -154,7 +154,11 @@ object CodingEnvironmentService {
             val entity = mapper.selectById(id) ?: throw IllegalArgumentException("编码环境 `$id` 不存在")
             val parsed = parseConfig(config.toString())
             validateConfig(parsed)
-            entity.config = gson.toJson(parsed)
+            entity.config = gson.toJson(gson.toJsonTree(parsed).asJsonObject.apply {
+                // Keep legacy data on ordinary environment saves, without importing or using it.
+                entity.config?.let { JsonParser.parseString(it).takeIf { it.isJsonObject }?.asJsonObject?.get("prompt_files") }
+                    ?.let { add("prompt_files", it) }
+            })
             mapper.updateById(entity)
             toRecord(entity)
         }

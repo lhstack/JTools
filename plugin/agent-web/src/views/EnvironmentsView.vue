@@ -92,6 +92,8 @@ const selectedPluginKeys = computed(() =>
 
 function toolDescription(name) {
   const map = {
+    ask_user: "暂停本轮，等待用户答复",
+    run_background: "异步运行 Bash；同时需要启用 bash",
     read_project_files: "读取项目文件",
     write_project_files: "创建或覆盖项目文件",
     replace_project_text: "精确替换项目文本",
