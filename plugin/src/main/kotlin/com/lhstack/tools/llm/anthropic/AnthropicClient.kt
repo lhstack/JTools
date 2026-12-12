@@ -24,8 +24,7 @@ import com.lhstack.tools.llm.provider.ClaimedContinuationBatch
 import com.lhstack.tools.llm.provider.ModelContinuationPort
 import com.lhstack.tools.llm.provider.asContinuationPort
 import com.lhstack.tools.llm.provider.ContextLimitExceeded
-import com.lhstack.tools.llm.provider.StreamPartialFailure
-import com.lhstack.tools.llm.provider.StreamRetryCarry
+import com.lhstack.tools.llm.provider.ModelStreamProtocolException
 import com.lhstack.tools.llm.provider.waitBeforeModelRetry
 import com.lhstack.tools.llm.provider.ModelStreamSink
 import com.lhstack.tools.llm.provider.ToolRuntime
@@ -198,28 +197,17 @@ class AnthropicClient(private val params: AnthropicClientParams) {
 
     private fun messageStream(request: AnthropicMessageRequest, cancel: ModelCancel?): ProviderRound {
         var retryAttempt = 0
-        var emittedPartial = false
         val failures = mutableListOf<String>()
         while (true) {
             try {
                 return messageStreamOnce(request.body(), request.anthropicBeta(), cancel, request.roundBudget != null)
             } catch (e: ModelRequestCancelledException) {
                 throw e
-            } catch (e: StreamPartialFailure) {
-                emittedPartial = true
+            } catch (e: ModelStreamProtocolException) {
+                throw e
+            } catch (e: Exception) {
                 throwIfCancelled(cancel)
-                retryAttempt += 1
-                failures.add("第 $retryAttempt 次重试判定，异常: ${e.original.message ?: e.original.toString()}")
-                if (retryAttempt <= request.maxRetries) {
-                    httpTrace?.retry()
-                    waitBeforeModelRetry(params.eventSink, e.original, cancel, request.retryIntervalMs)
-                    StreamRetryCarry.appendPartialToRequest(request::appendMessages, e.partial)
-                    continue
-                }
-                throw IllegalStateException("调用 Anthropic Messages stream API 失败:\n${failures.joinToString("\n")}")
-            } catch (e: Throwable) {
-                throwIfCancelled(cancel)
-                if (e is ContextLimitExceeded) throw if (emittedPartial) e.withoutReplay() else e
+                if (e is ContextLimitExceeded) throw e
                 retryAttempt += 1
                 failures.add("第 $retryAttempt 次重试判定，异常: ${e.message ?: e.toString()}")
                 if (retryAttempt <= request.maxRetries) {
@@ -238,50 +226,47 @@ class AnthropicClient(private val params: AnthropicClientParams) {
         val reasoning = mutableListOf<String>()
         val usage = Usage()
         val blocks = sortedMapOf<Long, StreamBlock>()
-        try {
         val parser = openStream(url, body, anthropicBeta, cancel, detectOverflow)
-        parser.use {
-            while (true) {
-                throwIfCancelled(cancel)
-                val event = parser.next() ?: break
-                val value = try {
-                    JsonParser.parseString(event.data)
-                } catch (e: Throwable) {
-                    httpTrace?.error(url, null, e.message ?: e.toString(), null)
-                    throw e
-                }
-                val obj = value.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                if (detectOverflow && (obj.has("error") || anthropicStreamEventName(event.event, obj) == "error")) {
-                    ContextLimitExceeded.fromEvent(obj)?.let {
-                        httpTrace?.error(url, null, it.message.orEmpty(), obj)
-                        throw it
+        try {
+            parser.use {
+                while (true) {
+                    throwIfCancelled(cancel)
+                    val event = parser.next()
+                        ?: throw ModelStreamProtocolException("Anthropic Messages 流在收到 message_stop 前结束")
+                    val value = JsonParser.parseString(event.data)
+                    val obj = value.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val type = anthropicStreamEventName(event.event, obj)
+                    if (type == "error" || obj.get("error")?.isJsonNull == false) {
+                        if (detectOverflow) ContextLimitExceeded.fromEvent(obj)?.let { throw it }
+                        val error = obj.get("error")?.takeIf { it.isJsonObject }?.asJsonObject
+                        val detail = error?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+                        throw ModelStreamProtocolException("Anthropic Messages stream API: ${detail ?: obj}")
                     }
-                    throw IllegalStateException("Anthropic Messages stream API: $obj")
-                }
-                when (anthropicStreamEventName(event.event, obj)) {
-                    "message_start" -> {
-                        obj.get("message")?.takeIf { it.isJsonObject }?.asJsonObject?.get("usage")?.let {
-                            usage.mergeSnapshot(AnthropicParser.usageFromValue(it))
+                    when (type) {
+                        "message_start" -> {
+                            obj.get("message")?.takeIf { it.isJsonObject }?.asJsonObject?.get("usage")?.let {
+                                usage.mergeSnapshot(AnthropicParser.usageFromValue(it))
+                            }
                         }
+                        "content_block_start" -> startStreamBlock(obj, blocks)
+                        "content_block_delta" -> applyStreamDelta(obj, text, reasoning, blocks)
+                        "message_delta" -> applyMessageDelta(obj, usage)
+                        "message_stop" -> break
                     }
-                    "content_block_start" -> startStreamBlock(obj, blocks)
-                    "content_block_delta" -> applyStreamDelta(obj, text, reasoning, blocks)
-                    "message_delta" -> {
-                        obj.get("usage")?.let { usage.mergeSnapshot(AnthropicParser.usageFromValue(it)) }
-                    }
-                    "message_stop" -> break
                 }
             }
-        }
-        throwIfCancelled(cancel)
-        val calls = toolCallsFromStreamBlocks(blocks)
-        val round = ProviderRound(response = text.toString())
-        round.reasoning.addAll(reasoning)
-        round.toolCalls.addAll(calls)
-        round.providerMessages.add(AnthropicParser.assistantMessage(text.toString(), calls))
-        round.usage.add(AnthropicParser.withTotal(usage))
-        traceRoundResponse(url, round)
-        return round
+            throwIfCancelled(cancel)
+            val calls = toolCallsFromStreamBlocks(blocks)
+            if (text.isBlank() && calls.isEmpty()) {
+                throw ModelStreamProtocolException("Anthropic Messages 已结束，但没有正文或工具调用")
+            }
+            val round = ProviderRound(response = text.toString())
+            round.reasoning.addAll(reasoning)
+            round.toolCalls.addAll(calls)
+            round.providerMessages.add(AnthropicParser.assistantMessage(text.toString(), calls))
+            round.usage.add(AnthropicParser.withTotal(usage))
+            traceRoundResponse(url, round)
+            return round
         } catch (e: ModelRequestCancelledException) {
             throw e
         } catch (e: ContextLimitExceeded) {
@@ -289,17 +274,21 @@ class AnthropicClient(private val params: AnthropicClientParams) {
         } catch (e: com.lhstack.tools.llm.ToolCallParseException) {
             // 参数解析失败必须重试原请求，不能执行同批的其他工具或追加失败响应。
             throw e
-        } catch (e: Throwable) {
-            return StreamRetryCarry.throwOrComplete(
-                StreamRetryCarry.outcome(
-                    e,
-                    text.toString(),
-                    reasoning,
-                    completeAnthropicToolCalls(blocks),
-                    AnthropicParser.withTotal(usage),
-                    AnthropicParser::assistantMessage,
-                ),
-            )
+        } catch (e: Exception) {
+            throwIfCancelled(cancel)
+            val failure = e as? ModelStreamProtocolException
+                ?: ModelStreamProtocolException("读取 Anthropic Messages 流失败：${e.message ?: e.javaClass.simpleName}", e)
+            httpTrace?.error(url, null, failure.message.orEmpty(), null)
+            throw failure
+        }
+    }
+
+    private fun applyMessageDelta(value: JsonObject, usage: Usage) {
+        value.get("usage")?.let { usage.mergeSnapshot(AnthropicParser.usageFromValue(it)) }
+        val reason = value.get("delta")?.takeIf { it.isJsonObject }?.asJsonObject?.get("stop_reason")
+            ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+        if (reason == "max_tokens" || reason == "model_context_window_exceeded") {
+            throw ModelStreamProtocolException("Anthropic Messages 输出未完成：stop_reason=$reason")
         }
     }
 
@@ -354,11 +343,6 @@ class AnthropicClient(private val params: AnthropicClientParams) {
 
     private fun toolCallsFromStreamBlocks(blocks: Map<Long, StreamBlock>): List<ProviderToolCall> =
         blocks.values.filter { it.blockType == "tool_use" }.map { it.intoToolCall() }
-
-    private fun completeAnthropicToolCalls(blocks: Map<Long, StreamBlock>): List<ProviderToolCall> =
-        blocks.values.filter { it.blockType == "tool_use" }.mapNotNull { block ->
-            StreamRetryCarry.completeToolCall(block.id, block.name, block.argumentsJson())
-        }
 
     // -------- list models page --------
 

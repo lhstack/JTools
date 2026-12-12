@@ -53,13 +53,15 @@ internal object OpenAiParser {
         return listOf(text)
     }
 
-    fun primaryChatDelta(value: JsonElement): JsonObject? {
+    fun primaryChatDelta(value: JsonElement): JsonObject? = primaryChatChoice(value)?.getObject("delta")
+
+    internal fun primaryChatChoice(value: JsonElement): JsonObject? {
         val choices = value.obj()?.getArray("choices") ?: return null
         for (choice in choices) {
             val obj = choice.obj() ?: continue
             val index = obj.get("index")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt
                 ?: throw IllegalStateException("OpenAI stream choice missing index")
-            if (index == 0) return obj.getObject("delta")
+            if (index == 0) return obj
         }
         return null
     }

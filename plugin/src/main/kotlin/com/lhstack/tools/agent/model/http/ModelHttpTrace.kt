@@ -58,6 +58,11 @@ class ModelHttpTrace(private val traceId: String) {
         }
     }
 
+    internal fun responsesStreamTiming(outcome: String, headersMs: Long?, firstEventMs: Long?, streamMs: Long?) {
+        LOG.info("[model-http] trace_id=$traceId responses_stream outcome=$outcome " +
+            "headers_ms=${headersMs ?: "-"} first_event_ms=${firstEventMs ?: "-"} stream_ms=${streamMs ?: "-"}")
+    }
+
     fun retry() {
         synchronized(lock) { retryCount += 1 }
     }
