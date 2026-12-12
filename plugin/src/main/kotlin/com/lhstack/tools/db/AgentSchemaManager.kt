@@ -25,8 +25,12 @@ internal object AgentSchemaManager {
     private fun applyCurrentSchema(connection: Connection, databaseFile: File) {
         val initializeDefaultPrompt = !tableExists(connection, "prompt_templates")
         executeSchemaStatements(connection)
-        if (initializeDefaultPrompt) DefaultPromptTemplate.insert(connection)
-        verifyDefaultPromptInitialization(connection, databaseFile, initializeDefaultPrompt)
+        if (initializeDefaultPrompt) {
+            DefaultPromptTemplate.insert(connection)
+            verifyDefaultPromptInitialization(connection, databaseFile)
+        } else {
+            DefaultPromptTemplate.upgradeLegacy(connection)
+        }
     }
 
     /**
@@ -137,9 +141,7 @@ internal object AgentSchemaManager {
     private fun verifyDefaultPromptInitialization(
         connection: Connection,
         databaseFile: File,
-        initializationRequired: Boolean,
     ) {
-        if (!initializationRequired) return
         connection.prepareStatement(
             "select count(*) from prompt_templates where name = ? and preamble = ?",
         ).use { statement ->

@@ -167,6 +167,7 @@
                 <li><b>Context Estimates:</b> The context meter and both manual and automatic compaction estimate the input from the request prepared for the selected provider, including prompts, summaries, history, tool definitions, calls and results, and background deliveries. Text still uses the configured <code>history_token_ratio</code>. Reserved output is shown separately; past usage is not used to estimate the next request.</li>
                 <li><b>Compaction Safeguards:</b> Repeated compaction includes the previous summary. If compaction fails or the new summary does not reduce estimated input, the previous summary and history boundary are preserved.</li>
                 <li><b>Project Prompt Files:</b> Enable or reorder the user and project <code>AGENTS.md</code> files and add custom UTF-8 text files. Enabled files are included in the prompt in list order. Selecting a file updates the list and context estimate without reloading the chat; cancelling leaves the list unchanged.</li>
+                <li><b>Default Prompt:</b> Updates the built-in coding rules. Existing templates are upgraded in place only if their name and full text match a known built-in version. Customized or renamed templates are preserved, and deleted templates are not recreated.</li>
                 <li><b>Packaging:</b> The plugin is packaged without ProGuard. The IntelliJ Platform compatibility range remains 251.0–263.*.</li>
             </ul>
             <ul>
@@ -176,6 +177,7 @@
                 <li><b>统一上下文估算：</b>占用显示、手动压缩和自动压缩按当前供应商的待发请求估算输入，计入提示词、摘要、历史、工具定义、工具调用与结果，以及后台任务交付。文本仍按字符数乘以 <code>history_token_ratio</code> 换算；输出额度单列为预留，不用上次实际用量推算下一轮占用。</li>
                 <li><b>压缩保护：</b>再次压缩时纳入旧摘要；压缩失败或新摘要未降低预计输入时，保留原摘要与历史保留边界。</li>
                 <li><b>项目提示词附件：</b>可启停和排序用户及项目的 <code>AGENTS.md</code>，也可添加自定义 UTF-8 文本文件。启用的文件按列表顺序加入提示词。选中文件只更新附件列表与上下文估算，不刷新对话；取消选择不改动原列表。</li>
+                <li><b>默认提示词：</b>更新内置编码任务执行规则。旧模板仅在名称和全文与已知内置版本完全匹配时原地升级；改过正文或名称的模板保持原样，已删除的模板不补建。</li>
                 <li><b>发布包：</b>插件打包不再经过 ProGuard，IntelliJ Platform 兼容范围仍为 251.0–263.*。</li>
             </ul>
 
