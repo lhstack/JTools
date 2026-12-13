@@ -10,7 +10,9 @@ import com.lhstack.tools.db.entity.ModelRequestLogEntity
 import com.lhstack.tools.db.mapper.ModelRequestLogMapper
 import com.lhstack.tools.db.service.ChatSessionService
 import com.lhstack.tools.agent.model.params.ResolvedModelConfig
+import org.apache.ibatis.session.SqlSession
 import java.time.LocalDateTime
+import java.util.UUID
 
 /**
  * 模型日志上下文。完全照抄 awake-claw model_log.rs 的 ModelLogContext。
@@ -207,38 +209,54 @@ object ModelLogService {
         val pageSize: Int,
     )
 
-    fun hasAgentRunDelivery(runId: String): Boolean = AgentDatabase.execute { session ->
-        session.getMapper(ModelRequestLogMapper::class.java)
-            .selectCount(
-                QueryWrapper<ModelRequestLogEntity>()
-                    .eq("message_type", "chat_turn")
-                    .like("request_data", "\"source_agent_run_id\":\"$runId\"")
-            ) > 0
-    }
+    private const val AGENT_RUN_ID_MATCH = "json_extract(request_data, '$.request_snapshot.agent_run_id') = {0}"
+    private const val AGENT_RUN_NOT_ENQUEUED = "coalesce(json_extract(response_data, '$.agent_run_enqueued'), 0) = 0"
 
-    fun agentRunLogByRunId(runId: String): ModelLogRecord? = AgentDatabase.execute { session ->
-        session.getMapper(ModelRequestLogMapper::class.java)
+    /** 与任务入队共用事务：失败会回滚回执，取消或清理任务不会触发重投。 */
+    internal fun markAgentRunEnqueued(session: SqlSession, logId: Long, sessionId: Long, runId: String): Boolean =
+        session.getMapper(ModelRequestLogMapper::class.java).update(
+            null,
+            UpdateWrapper<ModelRequestLogEntity>()
+                .eq("id", logId)
+                .eq("message_type", "agent_run")
+                .eq("status", "completed")
+                .apply(AGENT_RUN_ID_MATCH, runId)
+                .apply("json_extract(request_data, '$.request_snapshot.agent_run_session_id') = {0}", sessionId)
+                .apply("json_extract(request_data, '$.request_snapshot.agent_run_receiver') = 'ai'")
+                .apply(AGENT_RUN_NOT_ENQUEUED)
+                .setSql("response_data = json_set(coalesce(response_data, '{}'), '$.agent_run_enqueued', json('true'))"),
+        ) == 1
+
+    fun agentRunLogByRunId(runId: String): ModelLogRecord? =
+        AgentDatabase.execute { agentRunLogByRunId(it, runId) }
+
+    internal fun agentRunLogByRunId(session: SqlSession, runId: String): ModelLogRecord? {
+        val uuid = runCatching { UUID.fromString(runId) }.getOrNull()?.toString() ?: return null
+        if (!uuid.equals(runId, ignoreCase = true)) return null
+        return session.getMapper(ModelRequestLogMapper::class.java)
             .selectOne(
                 QueryWrapper<ModelRequestLogEntity>()
                     .eq("message_type", "agent_run")
-                    .like("request_data", "\"agent_run_id\":\"$runId\"")
+                    .apply(AGENT_RUN_ID_MATCH, uuid)
                     .orderByDesc("id")
                     .last("limit 1")
             )
             ?.let(::toModelLogRecord)
     }
 
-    fun listAgentRunLogsForSession(sessionId: Long): List<ModelLogRecord> = AgentDatabase.execute { session ->
-        session.getMapper(ModelRequestLogMapper::class.java)
-            .selectList(
-                QueryWrapper<ModelRequestLogEntity>()
-                    .eq("source_type", ChatSessionService.SESSION_SOURCE_TYPE)
-                    .likeLeft("source_id", sessionSourceSuffix(sessionId))
-                    .eq("message_type", "agent_run")
-                    .orderByAsc("id")
-            )
-            .map(::toModelLogRecord)
-    }
+    fun listAgentRunLogsForSession(sessionId: Long, pendingDeliveryOnly: Boolean = false): List<ModelLogRecord> =
+        AgentDatabase.execute { session ->
+            val query = QueryWrapper<ModelRequestLogEntity>()
+                .eq("source_type", ChatSessionService.SESSION_SOURCE_TYPE)
+                .likeLeft("source_id", sessionSourceSuffix(sessionId))
+                .eq("message_type", "agent_run")
+            if (pendingDeliveryOnly) {
+                query.eq("status", "completed")
+                    .apply("json_extract(request_data, '$.request_snapshot.agent_run_receiver') = 'ai'")
+                    .apply(AGENT_RUN_NOT_ENQUEUED)
+            }
+            session.getMapper(ModelRequestLogMapper::class.java).selectList(query.orderByAsc("id")).map(::toModelLogRecord)
+        }
 
     fun listModelLogs(limit: Int = 200): List<ModelLogRecord> = modelLogPage(1, limit.coerceIn(1, 1000)).rows
 

@@ -45,6 +45,7 @@ internal data class AgentRunStartRequest(
 
 internal data class AgentRunDelivery(
     val runId: String,
+    val logId: Long,
     val agentId: Long,
     val agentName: String,
     val projectPath: String,
@@ -86,13 +87,12 @@ internal object AgentRunService {
         var reasoning: String = "",
         var error: String? = null,
         var logId: Long? = null,
-        var deliveryDispatched: Boolean = false,
         val tools: LinkedHashMap<String, AgentToolItem> = linkedMapOf(),
     )
 
     private val runs = ConcurrentHashMap<String, RunState>()
     private val deletedRuns = ConcurrentHashMap.newKeySet<String>()
-    private val deliveredRunIds = ConcurrentHashMap.newKeySet<String>()
+    private val scheduledDeliveries = ConcurrentHashMap.newKeySet<String>()
     private val listeners = ConcurrentHashMap<String, MutableSet<(AgentRunSnapshot) -> Unit>>()
     private val deliveryListeners = ConcurrentHashMap<String, MutableSet<(AgentRunDelivery) -> Unit>>()
     private val pendingPublishes = ConcurrentHashMap<String, AgentRunSnapshot>()
@@ -151,9 +151,9 @@ internal object AgentRunService {
         )
     }
 
-    fun history(sessionId: Long): List<AgentRunSnapshot> {
+    fun history(sessionId: Long, pendingDeliveryOnly: Boolean = false): List<AgentRunSnapshot> {
         if (ChatSessionService.sessionById(sessionId) == null) return emptyList()
-        return ModelLogService.listAgentRunLogsForSession(sessionId).map { log ->
+        return ModelLogService.listAgentRunLogsForSession(sessionId, pendingDeliveryOnly).map { log ->
             val request = log.requestData.getAsJsonObject("request_snapshot")
             val structured = log.responseData.getAsJsonObject("structured_response")
             AgentRunSnapshot(
@@ -199,20 +199,12 @@ internal object AgentRunService {
         val key = ChatSessionService.normalizeProjectPath(projectPath)
         val values = deliveryListeners.computeIfAbsent(key) { ConcurrentHashMap.newKeySet() }
         values.add(listener)
-        runs.values
-            .filter { run -> run.projectPath == key && run.status == "completed" &&
-                run.receiver.requiresQueueDelivery() && !run.deliveryDispatched && run.response.isNotBlank()
-            }
-            .forEach(::dispatchDelivery)
+        runs.values.filter { it.projectPath == key }.forEach(::dispatchDelivery)
         dispatchPersistedDeliveries(key)
         return AutoCloseable {
             values.remove(listener)
             if (values.isEmpty()) deliveryListeners.remove(key, values)
         }
-    }
-
-    fun markDeliveryAccepted(runId: String) {
-        deliveredRunIds.remove(runId)
     }
 
     private fun execute(project: Project, request: AgentRunStartRequest, run: RunState) {
@@ -270,35 +262,36 @@ internal object AgentRunService {
     }
 
     private fun dispatchDelivery(run: RunState) {
-        val listener = deliveryListeners[run.projectPath]?.firstOrNull() ?: return
         val delivery = synchronized(run) {
-            if (run.status != "completed" || !run.receiver.requiresQueueDelivery() ||
-                run.response.isBlank() || run.deliveryDispatched ||
-                ModelLogService.hasAgentRunDelivery(run.runId)
-            ) {
-                return
-            }
-            run.deliveryDispatched = true
-            deliveredRunIds.add(run.runId)
-            AgentRunDelivery(run.runId, run.agentId, run.agentName, run.projectPath, run.sessionId, run.response)
+            val logId = run.logId ?: return
+            if (run.status != "completed" || !run.receiver.requiresQueueDelivery() || run.response.isBlank()) return
+            AgentRunDelivery(run.runId, logId, run.agentId, run.agentName, run.projectPath, run.sessionId, run.response)
         }
-        ApplicationManager.getApplication().invokeLater { listener(delivery) }
+        scheduleDelivery(delivery)
     }
 
     private fun dispatchPersistedDeliveries(projectPath: String) {
-        val listener = deliveryListeners[projectPath]?.firstOrNull() ?: return
         ChatSessionService.listVisibleSessions(projectPath)
             .asSequence()
-            .flatMap { session -> history(session.id).asSequence() }
-            .filter { run -> run.status == "completed" && AgentRunReceiver.from(run.receiver).requiresQueueDelivery() }
+            .flatMap { session -> history(session.id, pendingDeliveryOnly = true).asSequence() }
             .filter { run -> run.projectPath?.let(ChatSessionService::normalizeProjectPath) == projectPath }
-            .filter { run -> run.sessionId != null && run.response.isNotBlank() }
-            .filterNot { run -> ModelLogService.hasAgentRunDelivery(run.runId) }
-            .filter { run -> deliveredRunIds.add(run.runId) }
             .forEach { run ->
-                val delivery = AgentRunDelivery(run.runId, run.agentId, run.agentName, projectPath, requireNotNull(run.sessionId), run.response)
-                ApplicationManager.getApplication().invokeLater { listener(delivery) }
+                val sessionId = run.sessionId ?: return@forEach
+                val logId = run.logId ?: return@forEach
+                if (run.response.isBlank()) return@forEach
+                scheduleDelivery(AgentRunDelivery(run.runId, logId, run.agentId, run.agentName, projectPath, sessionId, run.response))
             }
+    }
+
+    private fun scheduleDelivery(delivery: AgentRunDelivery) {
+        if (deliveryListeners[delivery.projectPath].isNullOrEmpty() || !scheduledDeliveries.add(delivery.runId)) return
+        ApplicationManager.getApplication().invokeLater {
+            try {
+                deliveryListeners[delivery.projectPath]?.firstOrNull()?.invoke(delivery)
+            } finally {
+                scheduledDeliveries.remove(delivery.runId)
+            }
+        }
     }
 
     private fun streamSink(run: RunState) = object : ModelStreamSink {

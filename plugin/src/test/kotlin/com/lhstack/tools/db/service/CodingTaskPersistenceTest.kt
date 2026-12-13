@@ -14,6 +14,7 @@ import com.lhstack.tools.llm.UserContent
 import com.google.gson.JsonParser
 import com.lhstack.tools.agent.coding.PendingMessageTask
 import com.lhstack.tools.agent.model.http.ModelRequestCancelledException
+import com.lhstack.tools.agent.model.log.ModelLogService
 import com.lhstack.tools.db.AgentMetaObjectHandler
 import com.lhstack.tools.db.AgentSchemaManager
 import com.lhstack.tools.db.mapper.ChatSessionMapper
@@ -21,6 +22,7 @@ import com.lhstack.tools.db.mapper.ContextCompactionMapper
 import com.lhstack.tools.db.mapper.MessageEventMapper
 import com.lhstack.tools.db.mapper.MessageAppendItemMapper
 import com.lhstack.tools.db.mapper.MessageProcessingTaskMapper
+import com.lhstack.tools.db.mapper.ModelRequestLogMapper
 import org.apache.ibatis.mapping.Environment
 import org.apache.ibatis.session.SqlSession
 import org.apache.ibatis.session.defaults.DefaultSqlSessionFactory
@@ -354,6 +356,66 @@ class CodingTaskPersistenceTest {
         assertEquals("background-deferred", MessageStoreService.pendingMessageTasks(session).single().turnId)
     }
 
+    @Test
+    fun `agent run delivery is queued once during compaction and is not recreated after cancellation`() = withDatabase { session ->
+        val runId = "1a2b3c4d-1234-5678-9abc-123456789abc"
+        insertAgentRunLog(session, 1, runId)
+        assertTrue(MessageStoreService.finishMessageTask(session, 1, MessageTaskStatus.COMPLETED))
+        session.connection.createStatement().use {
+            it.executeUpdate("insert into context_compactions(session_type,session_id,agent_id,status,estimated_tokens_before) values('coding',1,1,'running',1)")
+        }
+        val queued = assertNotNull(MessageStoreService.enqueueAgentRunDelivery(session, 1, 1, runId, "agent result", JsonObject()))
+        assertEquals("agent-run-$runId", queued.turnId)
+        assertNull(MessageStoreService.enqueueAgentRunDelivery(session, 1, 1, runId, "agent result", JsonObject()))
+        assertTrue(MessageStoreService.pendingMessageTasks(session).isEmpty())
+        assertTrue(MessageStoreService.cancelPendingTask(session, 1, queued.taskId))
+        session.commit()
+        assertNull(MessageStoreService.enqueueAgentRunDelivery(session, 1, 1, runId, "agent result", JsonObject()))
+        assertEquals("0", query(session, "select count(*) from message_processing_tasks where id=${queued.taskId}"))
+    }
+
+    @Test
+    fun `failed agent delivery rolls back its receipt and can be retried`() = withDatabase { session ->
+        val runId = "2a2b3c4d-1234-5678-9abc-123456789abc"
+        insertAgentRunLog(session, 1, runId)
+        session.commit(true)
+        assertFailsWith<IllegalArgumentException> {
+            MessageStoreService.enqueueAgentRunDelivery(session, 1, 1, runId, "", JsonObject())
+        }
+        session.rollback()
+        assertNotNull(MessageStoreService.enqueueAgentRunDelivery(session, 1, 1, runId, "retry", JsonObject()))
+        assertNull(MessageStoreService.enqueueAgentRunDelivery(session, 1, 1, runId, "retry", JsonObject()))
+    }
+
+    @Test
+    fun `agent run lookup requires a UUID and matches only the exact request snapshot field`() = withDatabase { session ->
+        val runId = "3a2b3c4d-1234-5678-9abc-123456789abc"
+        val otherId = "4a2b3c4d-1234-5678-9abc-123456789abc"
+        insertAgentRunLog(session, 1, runId)
+        insertAgentRunLog(session, 2, otherId, providerRunId = runId)
+        assertEquals(1L, ModelLogService.agentRunLogByRunId(session, runId)?.id)
+        assertEquals(2L, ModelLogService.agentRunLogByRunId(session, otherId)?.id)
+        assertNull(ModelLogService.agentRunLogByRunId(session, "not-a-uuid"))
+        assertNull(ModelLogService.agentRunLogByRunId(session, "5a2b3c4d-1234-5678-9abc-123456789abc"))
+    }
+
+    private fun insertAgentRunLog(session: SqlSession, logId: Long, runId: String, providerRunId: String = runId) {
+        val request = JsonObject().apply {
+            add("request_snapshot", json("agent_run_id", runId).apply {
+                addProperty("agent_run_session_id", 1)
+                addProperty("agent_run_receiver", "ai")
+            })
+            add("provider_request", json("agent_run_id", providerRunId))
+        }
+        session.connection.prepareStatement(
+            "insert into model_request_logs(id,source_type,message_type,status,request_data) values(?,'session','agent_run','completed',?)"
+        ).use {
+            it.setLong(1, logId)
+            it.setString(2, request.toString())
+            it.executeUpdate()
+        }
+    }
+
     private fun json(key: String, value: String) = JsonObject().apply { addProperty(key, value) }
 
     private fun publish(session: SqlSession, eventId: Long, expected: Long, through: Long?, checkCancelled: () -> Unit = {}) =
@@ -398,6 +460,7 @@ class CodingTaskPersistenceTest {
                 addMapper(MessageProcessingTaskMapper::class.java)
                 addMapper(MessageAppendItemMapper::class.java)
                 addMapper(ContextCompactionMapper::class.java)
+                addMapper(ModelRequestLogMapper::class.java)
             }
             DefaultSqlSessionFactory(config).openSession(false).use(action)
         } finally {

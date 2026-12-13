@@ -6,6 +6,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lhstack.tools.agent.model.log.ModelLogService
 import com.lhstack.tools.agent.model.params.ModelParams
 import com.lhstack.tools.agent.coding.ClaimedAppendItem
 import com.lhstack.tools.agent.coding.MessageAppendStatus
@@ -92,6 +93,20 @@ object MessageStoreService {
         session.getMapper(MessageProcessingTaskMapper::class.java).insert(entity)
         val taskId = entity.id ?: throw IllegalStateException("message_processing_tasks 写入后未获得 id")
         return CreatedMessageTask(sessionId, turnId, taskId)
+    }
+
+    internal fun enqueueAgentRunDelivery(
+        logId: Long, sessionId: Long, runId: String, content: String, executionConfig: JsonObject,
+    ): CreatedMessageTask? = AgentDatabase.execute { session ->
+        enqueueAgentRunDelivery(session, logId, sessionId, runId, content, executionConfig)
+    }
+
+    internal fun enqueueAgentRunDelivery(
+        session: SqlSession, logId: Long, sessionId: Long, runId: String, content: String, executionConfig: JsonObject,
+    ): CreatedMessageTask? {
+        if (!ModelLogService.markAgentRunEnqueued(session, logId, sessionId, runId)) return null
+        return createMessageTask(session, sessionId, "agent-run-$runId", content, emptyList(), executionConfig,
+            deferWhileCompacting = true)
     }
 
     fun pendingMessageTasks(limit: Int, openWorkspaces: Collection<String>): List<PendingMessageTask> =
@@ -935,12 +950,14 @@ object MessageStoreService {
         }
     }
 
-    fun cancelPendingTask(sessionId: Long, taskId: Long): Boolean = AgentDatabase.execute { session ->
+    fun cancelPendingTask(sessionId: Long, taskId: Long): Boolean =
+        AgentDatabase.execute { cancelPendingTask(it, sessionId, taskId) }
+
+    internal fun cancelPendingTask(session: SqlSession, sessionId: Long, taskId: Long): Boolean {
         val mapper = session.getMapper(MessageProcessingTaskMapper::class.java)
-        val task = mapper.selectById(taskId) ?: return@execute false
-        if (task.sessionId != sessionId || task.status != MessageTaskStatus.PENDING.value) return@execute false
-        mapper.deleteById(taskId)
-        true
+        val task = mapper.selectById(taskId) ?: return false
+        if (task.sessionId != sessionId || task.status != MessageTaskStatus.PENDING.value) return false
+        return mapper.deleteById(taskId) == 1
     }
 
     fun updatePendingTask(sessionId: Long, taskId: Long, content: String, attachments: List<Long>): Boolean =

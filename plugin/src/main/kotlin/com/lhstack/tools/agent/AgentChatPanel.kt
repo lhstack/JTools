@@ -655,8 +655,7 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
 
     private fun enqueueAgentRunDelivery(delivery: AgentRunDelivery) {
         try {
-            MessageProcessor.enqueue(delivery.sessionId, delivery.content)
-            AgentRunService.markDeliveryAccepted(delivery.runId)
+            MessageProcessor.enqueueAgentRunDelivery(delivery.logId, delivery.sessionId, delivery.runId, delivery.content)
         } catch (error: Throwable) {
             project.errorNotify("对话", error.message ?: "无法接收 Agent 运行投递")
         }

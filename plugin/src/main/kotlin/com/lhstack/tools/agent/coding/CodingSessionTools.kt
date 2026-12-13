@@ -146,31 +146,34 @@ internal class CodingBackgroundBashTool(private val sessionId: Long, private val
     }
 
     override fun callJsonBlocking(args: JsonElement): JsonElement {
-        val obj = args.asJsonObject.deepCopy()
-        fun required(key: String): String {
-            val value = obj.remove(key)
-            require(value?.isJsonPrimitive == true && value.asJsonPrimitive.isString) { "缺少 $key" }
-            return value.asString.trim().also { require(it.isNotEmpty()) { "$key 不能为空" } }
-        }
-        val command = required("command")
-        val title = required("description")
-        require(title.length <= 200) { "后台任务标题最多 200 字符" }
-        if (obj.has("cwd")) {
-            val workDir = WorkspaceTools(cwd).resolveExistingPath(required("cwd"))
-            require(workDir.isDirectory) { "工作目录不存在: $workDir" }
-            obj.addProperty("cwd", workDir.path)
-        }
-        val timeout = obj.get("timeout_secs")?.let {
-            require(it.isJsonPrimitive && it.asJsonPrimitive.isNumber) { "timeout_secs 必须是整数" }
-            it.asString.toIntOrNull()?.takeIf { seconds -> seconds in 1..300 }
-                ?: throw IllegalArgumentException("timeout_secs 必须为 1–300 秒")
-        } ?: 30
-        obj.addProperty("command", command)
-        obj.addProperty("timeout_secs", timeout)
+        val (title, shellArgs) = parse(args)
         return CodingBackgroundTasks.start(sessionId, turnId, "bash", title) { _, _, cancel ->
-            BashTool(WorkspaceTools(cwd), cancel = cancel, maxOutputChars = outputLimit).executeBlocking(obj)
+            BashTool(WorkspaceTools(cwd), cancel = cancel, maxOutputChars = outputLimit).executeBlocking(shellArgs)
         }
     }
 
-    companion object { const val NAME = "run_background" }
+    companion object {
+        const val NAME = "run_background"
+
+        internal fun parse(args: JsonElement): Pair<String, JsonObject> {
+            val obj = args.asJsonObject.deepCopy()
+            fun required(key: String): String {
+                val value = obj.remove(key)
+                require(value?.isJsonPrimitive == true && value.asJsonPrimitive.isString) { "缺少 $key" }
+                return value.asString.trim().also { require(it.isNotEmpty()) { "$key 不能为空" } }
+            }
+            val command = required("command")
+            val title = required("description")
+            require(title.length <= 200) { "后台任务标题最多 200 字符" }
+            val timeout = obj.get("timeout_secs")?.let {
+                require(it.isJsonPrimitive && it.asJsonPrimitive.isNumber) { "timeout_secs 必须是整数" }
+                it.asString.toIntOrNull()?.takeIf { seconds -> seconds in 1..300 }
+                    ?: throw IllegalArgumentException("timeout_secs 必须为 1–300 秒")
+            } ?: 30
+            obj.addProperty("command", command)
+            obj.addProperty("timeout_secs", timeout)
+            // cwd 原样交给 BashTool，前台和后台使用同一套工作目录规则。
+            return title to obj
+        }
+    }
 }

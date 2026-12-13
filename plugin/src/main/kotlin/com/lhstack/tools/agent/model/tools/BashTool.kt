@@ -58,7 +58,7 @@ class BashTool(
                         },
                         "cwd": {
                             "type": "string",
-                            "description": "可选。命令的工作目录。省略时使用系统默认工作目录。"
+                            "description": "可选。命令的工作目录，可显式指定工作区内外的绝对路径。省略时使用当前工作区根目录。"
                         },
                         "timeout_secs": {
                             "type": "integer",

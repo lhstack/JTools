@@ -86,23 +86,35 @@ object MessageProcessor {
         require(MessageStoreService.runningContextCompactionId(sessionId) == null) {
             "上下文正在压缩，请等待压缩结果"
         }
-        val config = JsonObject().apply {
-            addProperty("agent_id", session.agentId)
-            addProperty("cwd", session.cwd)
-            promptId?.let { addProperty("prompt_id", it) } ?: session.promptId?.let { addProperty("prompt_id", it) }
-        }
         val created = MessageStoreService.createMessageTask(
             sessionId = sessionId,
             turnId = java.util.UUID.randomUUID().toString(),
             content = content,
             attachments = attachments,
-            executionConfig = config,
+            executionConfig = messageTaskConfig(session, promptId),
         )
         val task = MessageStoreService.sessionTasks(sessionId).first { it.id == created.taskId }
         val json = MessageStoreService.sessionTaskJson(task).apply { addProperty("type", "message_task") }
         broadcast(json.deepCopy())
         scan()
         return json
+    }
+
+    internal fun enqueueAgentRunDelivery(logId: Long, sessionId: Long, runId: String, content: String) {
+        val session = ChatSessionService.sessionById(sessionId)
+            ?: throw IllegalArgumentException("消息会话 `$sessionId` 不存在")
+        val created = MessageStoreService.enqueueAgentRunDelivery(logId, sessionId, runId, content, messageTaskConfig(session))
+            ?: return
+        MessageStoreService.sessionTasks(sessionId).firstOrNull { it.id == created.taskId }?.let { task ->
+            broadcast(MessageStoreService.sessionTaskJson(task).apply { addProperty("type", "message_task") })
+        }
+        scan()
+    }
+
+    private fun messageTaskConfig(session: ChatSessionRecord, promptId: Long? = null): JsonObject = JsonObject().apply {
+        addProperty("agent_id", session.agentId)
+        addProperty("cwd", session.cwd)
+        (promptId ?: session.promptId)?.let { addProperty("prompt_id", it) }
     }
 
     data class AppendDelivery(
