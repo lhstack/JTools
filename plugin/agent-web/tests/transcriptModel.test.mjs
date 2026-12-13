@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { toolPresentation } from '../src/components/chat/transcriptModel.js'
+import { diagnosticPresentation, projectAssistant, projectTranscript, toolPresentation } from '../src/components/chat/transcriptModel.js'
 
 function toolRow(name, args, status = 'running', result) {
   const context = { name, arguments: args, ...(status === 'running' ? {} : { result }) }
@@ -59,4 +59,40 @@ test('existing file, name search and shell previews are unchanged', () => {
   const shell = toolRow('bash', { command })
   assert.equal(shell.summary, command)
   assert.deepEqual(shell.blocks[0], { label: '命令', body: command, tone: 'command' })
+})
+
+const requestError = 'model API returned 404: {\n  "error": { "code": "model_not_found" }\n}'
+
+test('legacy failures retain multiline errors, original numbers and only the latest three attempts', () => {
+  const error = '调用 OpenAI Responses stream API 失败:\n' +
+    [1, 2, 3, 4, 5].map(n => `第 ${n} 次重试判定，异常: ${requestError}`).join('\n')
+  const view = diagnosticPresentation({ event_type: 'task_failed', context: { error } })
+  assert.deepEqual(view, {
+    title: '模型请求失败', reason: '404 model_not_found', total: 5,
+    attempts: [3, 4, 5].map(attempt => ({ attempt, error: requestError })),
+  })
+})
+
+test('retry notices keep the reported total without inventing unavailable historical attempts', () => {
+  const event = { event_type: 'model_retry', context: { retry_count: 7, error: requestError } }
+  assert.equal(diagnosticPresentation(event).total, 7)
+  assert.deepEqual(diagnosticPresentation(event).attempts, [{ attempt: 7, error: requestError }])
+  event.context.recent_attempts = [5, 6, 7].map(attempt => ({ attempt, error: `failure ${attempt}` }))
+  assert.equal(diagnosticPresentation(event).reason, 'failure 7')
+  assert.deepEqual(diagnosticPresentation(event).attempts.map(item => item.attempt), [5, 6, 7])
+  assert.equal(diagnosticPresentation({ event_type: 'task_failed', context: { error: '项目不可用' } }).title, '任务失败')
+})
+
+test('diagnostics are visible outside the process and empty replies do not create rows', () => {
+  const event = (id, event_type, context = {}) => ({ id, turn_id: 'turn', status: 'completed', event_type, context })
+  const empty = event(1, 'model_reply', { response: ' \n\t' })
+  const reasoning = event(2, 'model_reasoning', { reasoning: 'thinking' })
+  const retry = event(3, 'model_retry', { error: requestError })
+  const reply = event(4, 'model_reply', { response: 'answer' })
+  const failure = event(5, 'task_failed', { error: requestError })
+  const tail = event(6, 'model_reply', { response: '' })
+  const projection = projectAssistant([empty, reasoning, retry, reply, failure, tail])
+  assert.deepEqual(projection.process, [reasoning])
+  assert.deepEqual(projection.output, [retry, reply, failure])
+  assert.deepEqual(projectTranscript([{ ...empty, parent_event_id: 9 }]).children.get('9'), [])
 })

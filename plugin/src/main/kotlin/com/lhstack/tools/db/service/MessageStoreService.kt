@@ -787,22 +787,33 @@ object MessageStoreService {
         round: Int,
         error: String,
         parentEventId: Long?,
+    ): Long = AgentDatabase.execute { session -> upsertModelRetryEvent(session, sessionId, turnId, round, error, parentEventId) }
+
+    internal fun upsertModelRetryEvent(
+        session: SqlSession,
+        sessionId: Long,
+        turnId: String,
+        round: Int,
+        error: String,
+        parentEventId: Long?,
     ): Long {
-        val existing = messageEventsForTurn(sessionId, turnId, true).firstOrNull { event ->
-            event.eventType == MessageEventType.MODEL_RETRY &&
-                event.eventId == "retry_$round" &&
-                event.parentEventId == parentEventId
-        }
-        val previousCount = existing?.context?.get("retry_count")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
-        val retryCount = if (existing == null) 1L else previousCount + 1L
-        return upsertMessageEvent(
+        val eventId = "retry_$round"
+        val previous = findEvent(session, sessionId, turnId, parentEventId, MessageEventType.MODEL_RETRY, eventId)
+            ?.let { parseObject(it.context) }
+        val previousCount = previous?.get("retry_count")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+        val retryCount = previousCount + 1L
+        val attempts = previous?.get("recent_attempts")?.takeIf { it.isJsonArray }?.asJsonArray?.toList()
+            ?: previous?.get("error")?.takeIf { it.isJsonPrimitive && previousCount > 0 }
+                ?.let { listOf(retryAttempt(previousCount, it.asString)) }.orEmpty()
+        return insertEvent(
+            session,
             NewMessageEvent(
                 parentEventId = parentEventId,
                 sessionId = sessionId,
                 turnId = turnId,
                 status = MessageEventStatus.COMPLETED,
                 eventType = MessageEventType.MODEL_RETRY,
-                eventId = "retry_$round",
+                eventId = eventId,
                 summary = "retry ×$retryCount",
                 context = JsonObject().apply {
                     addProperty("round", round)
@@ -810,9 +821,18 @@ object MessageStoreService {
                     addProperty("failed_attempt", retryCount)
                     addProperty("next_attempt", retryCount + 1)
                     addProperty("error", error)
+                    add("recent_attempts", JsonArray().apply {
+                        attempts.takeLast(2).forEach(::add)
+                        add(retryAttempt(retryCount, error))
+                    })
                 },
             ),
         )
+    }
+
+    private fun retryAttempt(number: Long, error: String) = JsonObject().apply {
+        addProperty("attempt", number)
+        addProperty("error", error)
     }
 
     fun mergeToolCallResult(
@@ -1368,6 +1388,13 @@ object MessageStoreService {
         mapper.updateById(entity)
         Unit
     }
+
+    fun deleteDiagnosticEvent(sessionId: Long, eventId: Long): Boolean =
+        AgentDatabase.execute { session -> deleteDiagnosticEvent(session, sessionId, eventId) }
+
+    /** 仅删除当前会话的诊断叶子事件，不影响任务终态或模型日志。 */
+    internal fun deleteDiagnosticEvent(session: SqlSession, sessionId: Long, eventId: Long): Boolean =
+        session.getMapper(MessageEventMapper::class.java).deleteDiagnosticEvent(sessionId, eventId) == 1
 
     fun deleteMessageTurn(sessionId: Long, turnId: String): Boolean = AgentDatabase.execute { deleteMessageTurn(it, sessionId, turnId) }
 

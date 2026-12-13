@@ -182,6 +182,16 @@ object MessageProcessor {
         activeTasks.values.filter { it.sessionId == sessionId }.forEach(::stopActiveTurn)
     }
 
+    fun deleteDiagnosticEvent(sessionId: Long, eventId: Long): Boolean {
+        if (!MessageStoreService.deleteDiagnosticEvent(sessionId, eventId)) return false
+        broadcast(JsonObject().apply {
+            addProperty("type", "message_event_deleted")
+            addProperty("session_id", sessionId)
+            addProperty("id", eventId)
+        })
+        return true
+    }
+
     fun deleteTurn(sessionId: Long, turnId: String): Boolean {
         var deleted = false
         CodingBackgroundTasks.invalidate(sessionId, turnId) { deleted = MessageStoreService.deleteMessageTurn(sessionId, turnId) }

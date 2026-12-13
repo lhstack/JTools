@@ -19,10 +19,46 @@ export function attachmentsOf(event) {
 export const isPrompt = (event) => ['user_message', 'append_message'].includes(event.event_type)
 export const isQuestionReply = (event) => isPrompt(event) && (contextOf(event).question_id || Array.isArray(contextOf(event).question_answers))
 const isReply = (event) => event.event_type === 'model_reply'
-const activityTypes = new Set(['model_reasoning', 'tool_call', 'subagent', 'model_retry', 'auto_compaction'])
+export const isVisibleReply = (event) => isReply(event) && Boolean(messageText(event).trim())
+const activityTypes = new Set(['model_reasoning', 'tool_call', 'subagent', 'auto_compaction'])
 const backgroundStatusLabels = { completed: '已完成', failed: '失败', cancelled: '已取消' }
 export const isFinishedBackground = (event) => event.event_type === 'background_task' && Object.hasOwn(backgroundStatusLabels, event.status)
 export const isActivity = (event) => activityTypes.has(event.event_type) || isFinishedBackground(event)
+const isVisibleEvent = (event) => !isReply(event) || isVisibleReply(event)
+const diagnosticTypes = new Set(['model_retry', 'task_failed'])
+
+function numberedAttempts(error) {
+  // 旧版客户端将每次失败拼成文本；HTTP 响应体本身也可能有换行。
+  const markers = [...error.matchAll(/^第\s*(\d+)\s*次重试判定[，,]\s*异常[:：][ \t]*/gm)]
+  return markers.map((marker, index) => ({
+    attempt: Number(marker[1]),
+    error: error.slice(marker.index + marker[0].length, markers[index + 1]?.index).trim(),
+  }))
+}
+
+export function diagnosticPresentation(event) {
+  if (!diagnosticTypes.has(event.event_type)) return null
+  const context = contextOf(event)
+  const retry = event.event_type === 'model_retry'
+  const error = valueText(context.error || context.message || (!retry ? event.summary : '')).trim()
+  const legacy = numberedAttempts(error)
+  const recorded = (Array.isArray(context.recent_attempts) ? context.recent_attempts : [])
+    .filter(item => Number.isSafeInteger(item?.attempt) && item.attempt > 0 && typeof item.error === 'string')
+  const reportedCount = Math.max(Number(context.retry_count) || 0, Number(context.failed_attempt) || 0)
+  const attempts = recorded.length ? recorded : legacy.length ? legacy : error ? [{ attempt: reportedCount || 1, error }] : []
+  const total = Math.max(1, reportedCount, attempts.at(-1)?.attempt ?? 0)
+  const latest = attempts.at(-1)?.error ?? ''
+  const status = latest.match(/\b(?:model API returned|HTTP)\s+([45]\d{2})\b/i)?.[1]
+  const errorCode = latest.match(/"code"\s*:\s*"([\w.-]{1,80})"/)?.[1]
+    ?? latest.match(/"type"\s*:\s*"(?!error")([\w.-]{1,80})"/)?.[1]
+  const reason = [status, errorCode].filter(Boolean).join(' ') || Array.from(latest.split(/\r?\n/, 1)[0]).slice(0, 100).join('')
+  return {
+    title: retry || legacy.length || status ? '模型请求失败' : '任务失败',
+    reason,
+    total,
+    attempts: attempts.slice(-3),
+  }
+}
 
 export function backgroundPresentation(event) {
   const { title, kind, result = {} } = contextOf(event)
@@ -133,7 +169,7 @@ export function projectTranscript(events) {
   }
   const withoutDuplicate = (list) => list.some((e) => isReply(e) && e.event_id !== 'final')
     ? list.filter((e) => !isReply(e) || e.event_id !== 'final') : list
-  for (const [key, list] of children) children.set(key, withoutDuplicate(list))
+  for (const [key, list] of children) children.set(key, withoutDuplicate(list).filter(isVisibleEvent))
   return {
     children,
     turns: [...turns].map(([turnId, list]) => {
@@ -152,7 +188,7 @@ export function projectTranscript(events) {
 }
 
 export function projectAssistant(events, dockRuntime = false) {
-  const visible = events.filter((event) => !(dockRuntime && event.status === 'running' && ['user_question', 'background_task'].includes(event.event_type)))
+  const visible = events.filter(isVisibleEvent).filter((event) => !(dockRuntime && event.status === 'running' && ['user_question', 'background_task'].includes(event.event_type)))
   const lastReplyIndex = visible.reduce((last, event, index) => isReply(event) ? index : last, -1)
   const process = [], output = []
   visible.forEach((event, index) => {

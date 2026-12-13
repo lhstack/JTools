@@ -8,10 +8,31 @@ import com.lhstack.tools.db.entity.ContextCompactionEntity
 import com.lhstack.tools.db.entity.MessageProcessingTaskEntity
 import com.lhstack.tools.db.entity.AgentEventEntity
 import com.lhstack.tools.db.entity.CodingEnvironmentEntity
+import org.apache.ibatis.annotations.Delete
 import org.apache.ibatis.annotations.Param
 import org.apache.ibatis.annotations.Select
 
 interface MessageEventMapper : BaseMapper<MessageEventEntity> {
+    @Delete(
+        """
+        delete from message_events
+        where session_id=#{sessionId} and id=#{eventId}
+          and ((event_type='task_failed' and status='failed') or (event_type='model_retry' and status='completed'))
+          and exists (
+            select 1 from message_processing_tasks t
+            where t.session_id=message_events.session_id and t.turn_id=message_events.turn_id
+              and t.status in ('completed','failed','cancelled')
+          )
+          and not exists (
+            select 1 from message_processing_tasks t
+            where t.session_id=message_events.session_id and t.turn_id=message_events.turn_id
+              and t.status in ('pending','processing')
+          )
+          and not exists (select 1 from message_events child where child.parent_event_id=message_events.id)
+        """
+    )
+    fun deleteDiagnosticEvent(@Param("sessionId") sessionId: Long, @Param("eventId") eventId: Long): Int
+
     @Select(
         """
         with

@@ -503,9 +503,13 @@ function onEventLoaded(detail) {
   if (!detail?.id) return
   const next = [...(s.events || [])]
   const index = next.findIndex((item) => Number(item.id) === Number(detail.id))
-  if (index >= 0) next[index] = { ...next[index], ...detail }
-  else next.push(detail)
+  if (index < 0) return
+  next[index] = { ...next[index], ...detail }
   s.events = next
+}
+
+function deleteDiagnosticEvent(id) {
+  return api('timeline.deleteDiagnostic', { id, sessionId: String(s.currentSessionId) })
 }
 
 async function deleteTurn(turn) {
@@ -515,7 +519,7 @@ async function deleteTurn(turn) {
   try {
     await ElMessageBox.confirm('将删除这一轮的消息及执行记录，此操作无法撤销。', '删除这轮对话？', {
       type: 'warning',
-      confirmButtonText: '删除',
+      confirmButtonText: '删除整轮对话',
       cancelButtonText: '取消',
       confirmButtonClass: 'el-button--danger',
       autofocus: false,
@@ -1185,6 +1189,7 @@ function drop(event) {
         :message-tasks="tasks"
         :attachment-url="eventAttachmentUrl"
         :load-event-detail="loadEventDetail"
+        :delete-diagnostic-event="deleteDiagnosticEvent"
         dock-runtime
         @delete-turn="deleteTurn"
         @event-loaded="onEventLoaded"

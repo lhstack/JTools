@@ -27,6 +27,7 @@ import org.apache.ibatis.session.defaults.DefaultSqlSessionFactory
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory
 import org.sqlite.SQLiteDataSource
 import java.nio.file.Files
+import java.sql.DriverManager
 import kotlin.test.*
 
 class CodingTaskPersistenceTest {
@@ -110,6 +111,69 @@ class CodingTaskPersistenceTest {
         assertEquals("1", query(session, "select count(*) from message_events where turn_id='active' and event_type='user_message'"))
         assertNull(MessageStoreService.failMessageTask(session, task, "late error"))
         assertEquals(error, query(session, "select json_extract(context, '$.error') from message_events where id=$event"))
+    }
+
+    @Test
+    fun `retry event retains the latest three original attempt numbers and the full count`() = withDatabase { session ->
+        session.connection.createStatement().use { sql ->
+            sql.executeUpdate("insert into message_events(id,session_id,turn_id,status,event_type,event_id,summary,context) " +
+                "values(5,1,'active','completed','model_retry','retry_2','retry ×7',json_object('retry_count',7,'error','failure 7'))")
+        }
+        for (attempt in 8..9) {
+            assertEquals(5L, MessageStoreService.upsertModelRetryEvent(session, 1, "active", 2, "failure $attempt", null))
+        }
+        val migrated = JsonParser.parseString(query(session, "select context from message_events where id=5")).asJsonObject
+        assertEquals(listOf(7, 8, 9), migrated.getAsJsonArray("recent_attempts").map { it.asJsonObject.get("attempt").asInt })
+        for (attempt in 10..12) {
+            assertEquals(5L, MessageStoreService.upsertModelRetryEvent(session, 1, "active", 2, "failure $attempt", null))
+        }
+        val context = JsonParser.parseString(query(session, "select context from message_events where id=5")).asJsonObject
+        assertEquals(12, context.get("retry_count").asInt)
+        assertEquals(13, context.get("next_attempt").asInt)
+        assertEquals(listOf(10, 11, 12), context.getAsJsonArray("recent_attempts").map { it.asJsonObject.get("attempt").asInt })
+        assertEquals(listOf("failure 10", "failure 11", "failure 12"), context.getAsJsonArray("recent_attempts").map { it.asJsonObject.get("error").asString })
+    }
+
+    @Test
+    fun `diagnostic deletion persists without removing other events or changing task and log`() = withDatabase { session ->
+        val retry = MessageStoreService.upsertModelRetryEvent(session, 1, "active", 1, "network timeout", null)
+        session.connection.createStatement().use { sql ->
+            sql.executeUpdate("insert into message_events(session_id,turn_id,status,event_type,event_id,summary,context) " +
+                "values(1,'active','completed','model_reply','stream_reply_1','answer',json_object('response','answer'))")
+            sql.executeUpdate("insert into model_request_logs(source_type,source_id,status,error_data) values('coding','active','failed','timeout log')")
+        }
+        assertFalse(MessageStoreService.deleteDiagnosticEvent(session, 1, retry))
+        val failure = assertNotNull(MessageStoreService.failMessageTask(session, task, "request failed"))
+        session.commit()
+
+        assertFalse(MessageStoreService.deleteDiagnosticEvent(session, 2, failure))
+        assertFalse(MessageStoreService.deleteDiagnosticEvent(session, 1, 3)) // same-turn user message
+        assertTrue(MessageStoreService.deleteDiagnosticEvent(session, 1, failure))
+        assertEquals("1", query(session, "select count(*) from message_events where id=$retry"))
+        assertTrue(MessageStoreService.deleteDiagnosticEvent(session, 1, retry))
+        assertFalse(MessageStoreService.deleteDiagnosticEvent(session, 1, retry))
+        session.commit()
+
+        DriverManager.getConnection(session.connection.metaData.url).use { connection ->
+            connection.createStatement().use { statement ->
+                statement.executeQuery("select event_type from message_events where turn_id='active' order by id").use { rows ->
+                    assertEquals(listOf("user_message", "tool_call", "model_reply"), buildList {
+                        while (rows.next()) add(rows.getString(1))
+                    })
+                }
+                statement.executeQuery("select status,error from message_processing_tasks where id=1").use { rows ->
+                    assertTrue(rows.next())
+                    assertEquals("failed", rows.getString(1))
+                    assertEquals("request failed", rows.getString(2))
+                }
+                statement.executeQuery("select status,error_data from model_request_logs where source_id='active'").use { rows ->
+                    assertTrue(rows.next())
+                    assertEquals("failed", rows.getString(1))
+                    assertEquals("timeout log", rows.getString(2))
+                }
+            }
+        }
+        assertNull(MessageStoreService.failMessageTask(session, task, "late failure"))
     }
 
     @Test

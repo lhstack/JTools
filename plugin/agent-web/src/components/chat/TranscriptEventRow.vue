@@ -1,12 +1,12 @@
 <script setup>
 import { computed } from 'vue'
 import { useI18n } from '../../composables/useI18n.js'
-import { MagicStick, Monitor, Document, EditPen, Search, Tools, Loading, WarningFilled, ChatDotRound, RefreshRight, Collection, InfoFilled } from '@element-plus/icons-vue'
+import { ArrowRight, MagicStick, Monitor, Document, EditPen, Search, Tools, Loading, WarningFilled, ChatDotRound, Collection, InfoFilled } from '@element-plus/icons-vue'
 import TranscriptDisclosure from './TranscriptDisclosure.vue'
 import RuntimeEventCard from './RuntimeEventCard.vue'
 import QuestionHistoryCard from './QuestionHistoryCard.vue'
 import MarkdownContent from './MarkdownContent.vue'
-import { contextOf, messageText, thinkingText, toolPresentation, backgroundPresentation, isFinishedBackground, valueText, isActivity } from './transcriptModel.js'
+import { contextOf, messageText, thinkingText, toolPresentation, backgroundPresentation, diagnosticPresentation, isFinishedBackground, valueText, isActivity } from './transcriptModel.js'
 const { t } = useI18n()
 const props = defineProps({ event: { type: Object, required: true }, ui: { type: Object, required: true }, live: Boolean, progress: Boolean })
 const id = computed(() => String(props.event.id))
@@ -19,14 +19,16 @@ const visibleToolBlocks = computed(() => {
   return tool.value.kind === 'run' ? tool.value.blocks.filter((block) => block.tone !== 'command') : tool.value.blocks
 })
 const reasoning = computed(() => type.value === 'model_reasoning' ? thinkingText(props.event) : '')
-const title = computed(() => type.value === 'background_task' ? background.value?.title : ({ model_reasoning: '思考', subagent: context.value.agent_name || context.value.agent?.name || '子代理', model_retry: '模型重试', auto_compaction: '压缩上下文' })[type.value] || tool.value?.label)
+const title = computed(() => type.value === 'background_task' ? background.value?.title : ({ model_reasoning: '思考', subagent: context.value.agent_name || context.value.agent?.name || '子代理', auto_compaction: '压缩上下文' })[type.value] || tool.value?.label)
 const description = computed(() => type.value === 'subagent' ? context.value.title || context.value.task || props.event.summary : tool.value?.summary)
 const reasonExcerpt = computed(() => {
   const characters = Array.from(reasoning.value.replace(/\s+/g, ' ').trim())
   return characters.length > 100 ? `${characters.slice(0, 100).join('').trimEnd()}…` : characters.join('')
 })
 const state = computed(() => tool.value?.state || props.event.status)
-const icon = computed(() => type.value === 'background_task' ? Monitor : ({ model_reasoning: MagicStick, subagent: ChatDotRound, auto_compaction: Collection, model_retry: RefreshRight })[type.value] || ({ run: Monitor, read: Document, write: EditPen, edit: EditPen, search: Search })[tool.value?.kind] || Tools)
+const icon = computed(() => type.value === 'background_task' ? Monitor : ({ model_reasoning: MagicStick, subagent: ChatDotRound, auto_compaction: Collection })[type.value] || ({ run: Monitor, read: Document, write: EditPen, edit: EditPen, search: Search })[tool.value?.kind] || Tools)
+const diagnostic = computed(() => diagnosticPresentation(props.event))
+const diagnosticBlocked = computed(() => diagnostic.value && !props.ui.canDeleteDiagnostic(props.event))
 const open = computed(() => props.ui.isOpen(id.value, props.live && type.value === 'model_reasoning'))
 function toggle(event) { props.ui.toggle(id.value, open.value, event) }
 </script>
@@ -38,9 +40,34 @@ function toggle(event) { props.ui.toggle(id.value, open.value, event) }
       <footer v-if="!progress" class="pi-reply-actions">
         <el-button link size="small" @click="ui.openRawReply(event)">{{ t('chat.raw') }}</el-button>
         <el-button link size="small" @click="ui.copyReply(event)">{{ t('common.copy') }}</el-button>
-        <slot name="after-reply-actions" />
       </footer>
     </div>
+    <TranscriptDisclosure v-else-if="diagnostic" class="pi-diagnostic" :open="open"
+      :label="[diagnostic.title, diagnostic.reason, `共失败 ${diagnostic.total} 次`].filter(Boolean).join(' · ')" @toggle="toggle">
+      <template #head>
+        <el-icon class="pi-icon pi-diagnostic-chevron" :class="{ 'is-open': open }" aria-hidden="true"><ArrowRight /></el-icon>
+        <el-icon class="pi-icon pi-error" aria-hidden="true"><WarningFilled /></el-icon>
+        <span class="pi-row-label">{{ diagnostic.title }}</span>
+        <span v-if="diagnostic.reason" class="pi-summary pi-diagnostic-reason" :title="diagnostic.reason">· {{ diagnostic.reason }}</span>
+        <span class="pi-row-state pi-diagnostic-count">· 共失败 {{ diagnostic.total }} 次</span>
+      </template>
+      <template #action>
+        <el-button link size="small" type="danger" class="pi-diagnostic-delete"
+          :disabled="diagnosticBlocked || ui.isDeletingDiagnostic(id)"
+          :title="diagnosticBlocked ? '任务结束后可删除' : '仅删除此提示'"
+          @click.stop="ui.deleteDiagnostic(event)">删除此提示</el-button>
+      </template>
+      <p v-if="diagnostic.attempts.length < diagnostic.total" class="pi-note">
+        共失败 {{ diagnostic.total }} 次<span v-if="diagnostic.attempts.length">，显示最近记录的 {{ diagnostic.attempts.length }} 次</span>
+      </p>
+      <ol v-if="diagnostic.attempts.length" class="pi-diagnostic-attempts">
+        <li v-for="attempt in diagnostic.attempts" :key="attempt.attempt" :value="attempt.attempt" class="pi-tool-block">
+          <header>第 {{ attempt.attempt }} 次失败</header>
+          <pre>{{ attempt.error }}</pre>
+        </li>
+      </ol>
+      <p v-else class="pi-note">没有记录错误详情</p>
+    </TranscriptDisclosure>
     <TranscriptDisclosure v-else-if="title" :open="open" :label="`${title}${description ? `：${description}` : ''}`" @toggle="toggle">
       <template #head>
         <el-icon class="pi-icon" aria-hidden="true"><component :is="icon" /></el-icon>
@@ -102,8 +129,7 @@ function toggle(event) { props.ui.toggle(id.value, open.value, event) }
     <RuntimeEventCard v-else-if="type === 'background_task' && !background" :event="event" :session-id="ui.sessionId()" />
     <div v-else-if="type === 'runtime_delivery'" class="pi-system-notice pi-runtime-delivery"><el-icon><InfoFilled /></el-icon><span>后台结果 · {{ context.title || event.summary || '任务' }}</span></div>
     <div v-else-if="type === 'model_reply_cancelled'" class="pi-stopped" role="status"><span aria-hidden="true" />已停止</div>
-    <div v-else-if="type === 'task_failed'" class="pi-system-error" role="alert"><el-icon><WarningFilled /></el-icon><span>{{ context.error || context.message || event.summary || '执行失败' }}</span></div>
-    <div v-else-if="!isActivity(event) && type !== 'model_reply'" class="pi-system-notice"><el-icon><InfoFilled /></el-icon><span>{{ event.summary || type }}</span><pre v-if="context.error">{{ valueText(context.error) }}</pre></div>
+    <div v-else-if="!diagnostic && !isActivity(event) && type !== 'model_reply'" class="pi-system-notice"><el-icon><InfoFilled /></el-icon><span>{{ event.summary || type }}</span><pre v-if="context.error">{{ valueText(context.error) }}</pre></div>
     <div v-else-if="isActivity(event) && !title" class="pi-event" :class="`event-kind-${type}`" :data-event-id="id"><span class="pi-note">{{ event.summary || type }}</span></div>
   </div>
 </template>
@@ -111,4 +137,10 @@ function toggle(event) { props.ui.toggle(id.value, open.value, event) }
 <style scoped>
 .pi-runtime-delivery { color: var(--jb-muted); font-size: 11px; }
 .pi-runtime-delivery :deep(.el-icon) { color: var(--jb-muted); }
+.pi-diagnostic :deep(.pi-row) { min-width: 0; }
+.pi-diagnostic :deep(.pi-row .pi-icon.pi-error) { color: var(--el-color-danger); }
+.pi-diagnostic :deep(.pi-summary.pi-diagnostic-reason) { flex: 0 1 auto; }
+.pi-diagnostic :deep(.pi-row-state.pi-diagnostic-count) { margin-inline-start: 0; }
+.pi-diagnostic-chevron.is-open { transform: rotate(90deg); }
+.pi-diagnostic-attempts { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 </style>

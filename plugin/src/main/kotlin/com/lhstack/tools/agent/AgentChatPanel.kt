@@ -1407,6 +1407,14 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
                 val eventId = requireNotNull(id?.toLongOrNull()) { "缺少事件 ID" }
                 MessageStoreService.messageEvent(eventId, true)?.takeIf { it.sessionId == currentSessionId }?.toBrowserJson()
             }
+            "timeline.deleteDiagnostic" -> {
+                val sessionId = currentSessionId ?: error("没有选中会话")
+                require(payload.get("sessionId")?.asLong == sessionId) { "会话已切换" }
+                val eventId = requireNotNull(id?.toLongOrNull()?.takeIf { it > 0 }) { "缺少有效的事件 ID" }
+                check(MessageProcessor.deleteDiagnosticEvent(sessionId, eventId)) {
+                    "只能删除已结束任务的单条失败或重试提示，或该提示已不存在"
+                }
+            }
             "timeline.deleteTurn" -> currentSessionId?.let { sessionId ->
                 val turnId = payload.get("turnId")?.takeUnless { it.isJsonNull }?.asString
                     ?: error("缺少 turnId")
@@ -1589,6 +1597,11 @@ class AgentChatPanel(private val project: Project) : SimpleToolWindowPanel(true,
                     chatBrowser.patchState(com.google.gson.JsonObject().apply {
                         add("events", com.google.gson.JsonArray().apply { add(event) })
                     })
+                }
+                "message_event_deleted" -> {
+                    val id = payload.get("id").asLong
+                    browserEvents.removeAll { it.get("id")?.asLong == id }
+                    chatBrowser.patchState(JsonObject().apply { add("deleted_event", payload) })
                 }
                 "message_task" -> {
                     if (payload.get("deleted")?.takeIf { it.isJsonPrimitive }?.asBoolean == true) {

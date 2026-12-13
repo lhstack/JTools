@@ -231,6 +231,7 @@ internal class AgentChatBrowser(
         var historyRevision: com.google.gson.JsonElement? = null
         var drafts: com.google.gson.JsonElement? = null
         val messageTasks = com.google.gson.JsonArray()
+        val deletedEvents = com.google.gson.JsonArray()
         patches.forEach { patch ->
             patch.get("events")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { item ->
                 val id = item.takeIf { it.isJsonObject }?.asJsonObject?.get("id")?.takeIf { it.isJsonPrimitive }?.asLong
@@ -240,6 +241,7 @@ internal class AgentChatBrowser(
             patch.get("context")?.let { context = it }
             patch.get("historyRevision")?.let { historyRevision = it }
             patch.get("drafts")?.let { drafts = it }
+            patch.get("deleted_event")?.let(deletedEvents::add)
             patch.get("message_task")?.let { messageTasks.add(it) }
             patch.get("message_tasks")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { messageTasks.add(it) }
         }
@@ -249,6 +251,7 @@ internal class AgentChatBrowser(
             context?.let { add("context", it) }
             historyRevision?.let { add("historyRevision", it) }
             drafts?.let { add("drafts", it) }
+            if (!deletedEvents.isEmpty) add("deleted_events", deletedEvents)
             if (messageTasks.size() == 1) add("message_task", messageTasks.get(0))
             if (messageTasks.size() > 0) add("message_tasks", messageTasks)
         }

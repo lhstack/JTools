@@ -38,6 +38,12 @@ function applyHostPatch(payload){
     events.sort((left,right)=>Number(left.id)-Number(right.id))
     hostState.events=events
   }
+  if(Array.isArray(payload.deleted_events)){
+    const deletedIds=new Set(payload.deleted_events
+      .filter(event=>Number(event.session_id)===Number(hostState.currentSessionId))
+      .map(event=>String(event.id)))
+    if(deletedIds.size) hostState.events=(hostState.events||[]).filter(event=>!deletedIds.has(String(event.id)))
+  }
   const taskEvents=[]
   if(Array.isArray(payload.message_tasks)) taskEvents.push(...payload.message_tasks)
   else if(payload.message_task) taskEvents.push(payload.message_task)

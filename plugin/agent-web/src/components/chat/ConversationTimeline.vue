@@ -1,7 +1,7 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { ArrowRight, ChatDotRound, CircleCheck, Collection, Connection, InfoFilled, Loading, MagicStick, Paperclip, RefreshRight, Tools, WarningFilled } from '@element-plus/icons-vue'
+import { ArrowRight, ChatDotRound, CircleCheck, Collection, Connection, InfoFilled, Loading, MagicStick, MoreFilled, Paperclip, RefreshRight, Tools, WarningFilled } from '@element-plus/icons-vue'
 import RuntimeEventCard from './RuntimeEventCard.vue'
 import QuestionHistoryCard from './QuestionHistoryCard.vue'
 import TranscriptEventRow from './TranscriptEventRow.vue'
@@ -21,6 +21,7 @@ const props = defineProps({
   attachmentUrl: { type: Function, default: null },
   attachmentKind: { type: String, default: 'chat' },
   loadEventDetail: { type: Function, default: null },
+  deleteDiagnosticEvent: { type: Function, required: true },
   dockRuntime: Boolean
 })
 const emit = defineEmits(['delete-turn', 'preview-attachment', 'event-loaded', 'layout-changed'])
@@ -43,13 +44,13 @@ const transcript = computed(() => projectTranscript(props.events || []))
 const projectedParts = computed(() => new Map(transcript.value.turns.map(turn => [turn.turnId,
   turn.parts.map(part => ({ ...part, projection: projectAssistant(part.events, props.dockRuntime) })),
 ])))
-const deleteReplyIds = computed(() => new Map(transcript.value.turns.map((turn) => [
-  turn.turnId,
-  turn.events.findLast((event) => event.event_type === 'model_reply')?.id
-])))
 const openProcessIds = ref(new Set())
 const openTurnProcessIds = ref(new Set())
 const openAnswerProgressIds = ref(new Set())
+const deletingDiagnosticIds = reactive(new Set())
+const activeTurnIds = computed(() => new Set(props.messageTasks
+  .filter(task => task.status === 'pending' || task.status === 'processing')
+  .map(task => String(task.turn_id))))
 const stableId = (...parts) => parts.map((part) => String(part ?? '').replace(/[^\p{L}\p{N}_.-]/gu, '_')).join(':')
 const turnProcessId = (turnId, partIndex) => stableId('turn-process', turnId, partIndex)
 
@@ -89,6 +90,22 @@ const transcriptUi = {
   loadError(id) { return messageEventLoadErrors.value[String(id)] || '' },
   sessionId() { return props.sessionId },
   children(id) { return transcript.value.children.get(String(id)) || [] },
+  canDeleteDiagnostic(event) {
+    return !activeTurnIds.value.has(String(event.turn_id)) && !this.children(event.id).length
+  },
+  isDeletingDiagnostic(id) { return deletingDiagnosticIds.has(id) },
+  async deleteDiagnostic(event) {
+    const id = String(event.id)
+    if (!this.canDeleteDiagnostic(event) || deletingDiagnosticIds.has(id)) return
+    deletingDiagnosticIds.add(id)
+    try {
+      await props.deleteDiagnosticEvent(id)
+    } catch (error) {
+      ElMessage.error(error?.message || String(error))
+    } finally {
+      deletingDiagnosticIds.delete(id)
+    }
+  },
   async load(id) {
     const key = String(id)
     if (!props.loadEventDetail || loadingMessageEventIds.value.has(key)) return
@@ -692,17 +709,20 @@ function toolResult(event) {
             </div>
           </section>
           <template v-else-if="segment === 'output'">
-            <TranscriptEventRow v-for="event in part.projection.output" :key="event.id" :event="event" :ui="transcriptUi" :live="event.status === 'running'">
-              <template #after-reply-actions>
-                <el-button v-if="event.id === deleteReplyIds.get(turn.turnId)" link size="small" type="danger" class="pi-turn-delete" @click.stop="deleteTurn(turn)">{{ t('common.delete') }}</el-button>
-              </template>
-            </TranscriptEventRow>
+            <TranscriptEventRow v-for="event in part.projection.output" :key="event.id" :event="event" :ui="transcriptUi" :live="event.status === 'running'" />
           </template>
         </template></div>
       </div>
     </template>
-    <div v-if="turn.events.length && deleteReplyIds.get(turn.turnId) == null" class="pi-turn-actions">
-      <el-button link size="small" type="danger" @click.stop="deleteTurn(turn)">{{ t('common.delete') }}</el-button>
+    <div v-if="turn.events.length" class="pi-turn-actions">
+      <el-dropdown trigger="click" placement="bottom-end" @command="command => command === 'delete-turn' && deleteTurn(turn)">
+        <el-button text size="small" :icon="MoreFilled" aria-label="本轮操作" title="本轮操作" />
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item command="delete-turn">删除整轮对话</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
     </div>
   </article>
   <article v-for="turn in conversationTurns" :key="`legacy-${turn.turnId}`" v-if="false" class="conversation-turn">
@@ -1078,7 +1098,6 @@ function toolResult(event) {
 :deep(.pi-reply-actions) { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; padding-top: 0; }
 :deep(.pi-reply-actions .el-button) { height: 23px; margin: 0; color: var(--jb-muted); }
 :deep(.pi-reply-actions .el-button:hover) { color: var(--jb-text); background: transparent; }
-:deep(.pi-reply-actions .pi-turn-delete:hover), :deep(.pi-reply-actions .pi-turn-delete:focus-visible) { color: var(--el-color-danger); }
 .pi-user-attachments { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
 .pi-file-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; padding: 5px 8px; border: 1px solid var(--el-border-color-lighter); border-radius: 7px; color: var(--el-text-color-regular); font-size: 12px; text-decoration: none; }
 .pi-file-chip > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
