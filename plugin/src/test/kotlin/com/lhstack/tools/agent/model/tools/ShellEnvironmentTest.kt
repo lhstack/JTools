@@ -46,7 +46,7 @@ class ShellEnvironmentTest {
 
         val bash = bashToolSource()
         assertTrue(bash.contains("\"sh\" -> \"语法是 POSIX sh"))
-        assertTrue(bash.contains("\"cmd\" -> SelectedShell(id, program, arrayOf(\"/C\"), winCharset)"))
+        assertEquals(null, SelectedShell.select("Windows 11", null).envProbe)
     }
 
     @Test

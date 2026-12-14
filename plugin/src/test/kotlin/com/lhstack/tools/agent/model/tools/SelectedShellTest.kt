@@ -23,8 +23,9 @@ class SelectedShellTest {
 
         assertEquals("pwsh", shell.label)
         assertEquals(directory.resolve("pwsh.exe").toString(), shell.program)
-        assertContentEquals(arrayOf("-NoProfile", "-NonInteractive", "-Command"), shell.args)
-        assertNotNull(shell.envProbe)
+        assertContentEquals(arrayOf("-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "Text", "-OutputFormat", "Text", "-EncodedCommand"), shell.args)
+        assertEquals(Charsets.UTF_8, shell.outputCharset)
+        assertContentEquals(arrayOf("-NonInteractive", "-Command"), assertNotNull(shell.envProbe).args)
     }
 
     @Test
@@ -35,7 +36,8 @@ class SelectedShellTest {
 
         assertEquals("powershell", shell.label)
         assertEquals(root.resolve("powershell.exe").toString(), shell.program)
-        assertContentEquals(arrayOf("-NoProfile", "-NonInteractive", "-Command"), shell.args)
+        assertEquals("-EncodedCommand", shell.args.last())
+        assertEquals(Charsets.UTF_8, shell.outputCharset)
         assertNotNull(shell.envProbe)
     }
 
@@ -59,7 +61,8 @@ class SelectedShellTest {
         for (path in listOf(null, "", ";;", root.toString())) {
             val shell = SelectedShell.select("Windows 10", path)
             assertEquals("cmd", shell.label)
-            assertContentEquals(arrayOf("/C"), shell.args)
+            assertContentEquals(arrayOf("/D", "/Q", "/V:OFF", "/S", "/C"), shell.args)
+            assertEquals(Charsets.UTF_8, shell.outputCharset)
             assertNull(shell.envProbe)
         }
     }

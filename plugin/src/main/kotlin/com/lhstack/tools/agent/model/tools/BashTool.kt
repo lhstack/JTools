@@ -137,7 +137,7 @@ class BashTool(
         val refreshEnv = obj.get("refresh_env")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }
             ?.asBoolean ?: false
 
-        val builder = ProcessBuilder(shell.program, *shell.args, command)
+        val builder = ProcessBuilder(shell.invocation(command))
             .directory(cwd)
             .redirectErrorStream(false)
         // 先应用用户 shell 环境（含 rc 文件里的 PATH 与版本管理器设置），再叠加调用方传入的
@@ -248,7 +248,7 @@ data class SelectedShell(
     val label: String,
     val program: String,
     val args: Array<String>,
-    /** 子进程 stdout/stderr 的实际编码：Windows 用系统 native 编码（代码页，如 GBK），Unix 用 UTF-8。 */
+    /** Shell 命令的预期输出编码；外部程序仍可能使用自己的编码。 */
     val outputCharset: Charset,
     /**
      * 用户环境探测策略；null 表示该 shell 没有可靠的用户配置可加载。
@@ -257,6 +257,11 @@ data class SelectedShell(
     val envProbe: ShellEnvProbe? = null,
     val fallbackFrom: String? = null,
 ) {
+    internal val envProbeCharset: Charset
+        get() = if (label == "pwsh" || label == "powershell") systemNativeCharset() else outputCharset
+
+    internal fun invocation(command: String): List<String> = ShellInvocation.build(this, command)
+
     internal fun description(): String = buildString {
         append("命令由 ${displayName(label)} 执行（启动方式：$program ${args.joinToString(" ")}）。")
         fallbackFrom?.let { append("所选 Shell（${displayName(it)}）不可用，已按自动优先级回退。") }
@@ -340,10 +345,9 @@ data class SelectedShell(
             val available = priority.mapNotNull { id -> resolveProgram(id, path, windows, env)?.let { id to it } }
             val (id, program) = available.firstOrNull { it.first == preferred }
                 ?: available.firstOrNull() ?: (if (windows) "cmd" else "sh").let { it to it }
-            val winCharset = if (windows) systemNativeCharset() else Charsets.UTF_8
             val shell = when (id) {
-                "pwsh", "powershell" -> SelectedShell(id, program, arrayOf("-NoProfile", "-NonInteractive", "-Command"), winCharset, envProbe = PWSH_PROBE)
-                "cmd" -> SelectedShell(id, program, arrayOf("/C"), winCharset)
+                "pwsh", "powershell" -> SelectedShell(id, program, ShellInvocation.powerShellArgs(), Charsets.UTF_8, envProbe = PWSH_PROBE)
+                "cmd" -> SelectedShell(id, program, ShellInvocation.cmdArgs(), Charsets.UTF_8)
                 "git-bash" -> SelectedShell(id, program, arrayOf("--noprofile", "--norc", "-c"), Charsets.UTF_8)
                 "zsh" -> SelectedShell(id, program, arrayOf("-lc"), Charsets.UTF_8, envProbe = ZSH_PROBE)
                 "bash" -> SelectedShell(id, program, arrayOf("-lc"), Charsets.UTF_8, envProbe = BASH_PROBE)
@@ -380,9 +384,7 @@ data class SelectedShell(
         }
 
         /**
-         * 系统 native 编码：子进程（PowerShell/cmd）输出字节按此编码。
-         * Windows 中文环境下为 GBK（代码页 936）。取 sun.jnu.encoding（JVM 推导的平台原生编码），
-         * 而不是 file.encoding（JDK18+ 默认 UTF-8，与子进程实际输出不一致）。
+         * Windows PowerShell 的环境探测仍用原生编码（如 GBK），不经过命令执行包装。
          */
         fun systemNativeCharset(): Charset {
             val name = System.getProperty("sun.jnu.encoding") ?: System.getProperty("native.encoding")

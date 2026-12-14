@@ -75,7 +75,7 @@ object ShellEnvironment {
                 return null
             }
             if (process.exitValue() != 0) return null
-            parseEnv(raw.toString(shell.outputCharset)).takeIf { it.isNotEmpty() }
+            parseEnv(raw.toString(shell.envProbeCharset)).takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 
