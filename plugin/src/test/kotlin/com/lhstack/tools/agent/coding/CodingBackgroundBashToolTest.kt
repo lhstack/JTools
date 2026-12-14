@@ -13,6 +13,23 @@ import org.junit.jupiter.api.io.TempDir
 
 class CodingBackgroundBashToolTest {
     @Test
+    fun `foreground and background describe the same effective shell`(@TempDir root: Path) {
+        for (shell in listOf(
+            SelectedShell.select("Linux", null, "bash"),
+            SelectedShell.select("Windows 11", null),
+        )) {
+            val foreground = BashTool(WorkspaceTools(root.toString()), shell = shell, backgroundAvailable = true).definition("")
+            val background = CodingBackgroundBashTool(1, "turn", root.toString(), 8000, shell).definition("")
+            assertTrue(foreground.description.contains(shell.description()))
+            assertTrue(background.description.contains(shell.description()))
+            assertTrue(foreground.description.contains("run_background"))
+            assertTrue(background.description.contains("自动送达"))
+            val foregroundCommand = foreground.parameters.asJsonObject.getAsJsonObject("properties").get("command")
+            val backgroundCommand = background.parameters.asJsonObject.getAsJsonObject("properties").get("command")
+            assertEquals(foregroundCommand, backgroundCommand)
+        }
+    }
+    @Test
     fun `background shell uses explicit working directory or defaults to workspace`(@TempDir root: Path) {
         val workspace = Files.createDirectory(root.resolve("workspace"))
         val external = Files.createDirectory(root.resolve("outside workspace"))

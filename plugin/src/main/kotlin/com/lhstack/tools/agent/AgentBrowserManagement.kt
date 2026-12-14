@@ -9,6 +9,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.lhstack.tools.agent.model.log.ModelLogService
 import com.lhstack.tools.agent.model.tools.BuiltinTools
 import com.lhstack.tools.agent.model.tools.RuntimeTools
+import com.lhstack.tools.agent.model.tools.SelectedShell
 import com.lhstack.tools.concurrent.AgentExecutors
 import com.lhstack.tools.db.config.AgentDistillConfig
 import com.lhstack.tools.db.config.AgentEnabledItemsConfig
@@ -150,6 +151,14 @@ internal object AgentBrowserManagement {
                 "1000000",
             ),
             ConfigField("mcp.call.max_output_chars", "MCP 调用最大返回字符", "仅限制 mcp.call 返回；超限只返回摘要和完整 UTF-8 JSON 文件地址，可用 Bash 按路径分批读取。默认 8000，最小 1024 字符。", "number", "8000"),
+            ConfigField(
+                SelectedShell.SETTING_KEY,
+                "命令 Shell",
+                "bash 和 run_background 共用。默认自动选择；指定的 Shell 不可用时按自动优先级回退。保存后对新一轮生效。",
+                "select",
+                SelectedShell.AUTO,
+                { SelectedShell.settingOptions(SettingService.setting(SelectedShell.SETTING_KEY)) },
+            ),
             ConfigField(
                 "bash.max_output_chars",
                 "Bash 最大输出",
@@ -421,6 +430,7 @@ internal object AgentBrowserManagement {
             // 润色 Agent 等配置直接影响对话面板入口，保存后需要通知宿主同步状态。
             "config.save" -> {
                 val values = payload.getAsJsonObject("values")
+                values.get(SelectedShell.SETTING_KEY)?.let { SelectedShell.validateSetting(it.asString) }
                 values.get("mcp.call.max_output_chars")?.let { value ->
                     com.lhstack.tools.agent.model.tools.McpCallOutputSupport.validateConfiguredLimit(value.asString)
                 }

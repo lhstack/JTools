@@ -44,6 +44,8 @@ object RuntimeTools {
         readOnly: Boolean = false,
         skillSources: List<com.lhstack.tools.agent.resources.SkillSource>? = null,
         resourceLookup: (() -> com.lhstack.tools.agent.resources.RuntimeResourceSnapshot)? = null,
+        shell: SelectedShell? = null,
+        backgroundAvailable: Boolean = false,
     ): List<ToolDyn> {
         val workspaceTools = WorkspaceTools(workspace)
         val tools = mutableListOf<ToolDyn>()
@@ -57,6 +59,8 @@ object RuntimeTools {
                     toolEnvVars,
                     cancel,
                     maxOutputChars = bashMaxOutputChars(codingSession),
+                    shell = shell ?: SelectedShell.current(),
+                    backgroundAvailable = backgroundAvailable,
                 )
             )
         }

@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.lhstack.tools.agent.model.http.ModelCancel
 import com.lhstack.tools.agent.model.tools.BashTool
+import com.lhstack.tools.agent.model.tools.SelectedShell
 import com.lhstack.tools.agent.model.tools.WorkspaceTools
 import com.lhstack.tools.concurrent.AgentExecutors
 import com.lhstack.tools.db.service.MessageStoreService
@@ -133,22 +134,27 @@ internal class CodingAskUserTool(private val sessionId: Long, private val turnId
     }
 }
 
-internal class CodingBackgroundBashTool(private val sessionId: Long, private val turnId: String,
-                                      private val cwd: String, private val outputLimit: Int) : ToolDyn {
+internal class CodingBackgroundBashTool(
+    private val sessionId: Long,
+    private val turnId: String,
+    private val cwd: String,
+    private val outputLimit: Int,
+    private val shell: SelectedShell = SelectedShell.current(),
+) : ToolDyn {
     override fun definition(prompt: String): ToolDefinition {
-        val schema = BashTool(WorkspaceTools(cwd)).definition(prompt).parameters.deepCopy().asJsonObject
+        val schema = BashTool(WorkspaceTools(cwd), shell = shell).definition(prompt).parameters.deepCopy().asJsonObject
         schema.getAsJsonObject("properties").apply {
             add("description", JsonParser.parseString("""{"type":"string","description":"任务短标题"}"""))
             add("timeout_secs", JsonParser.parseString("""{"type":"integer","minimum":1,"maximum":300,"default":30}"""))
         }
         schema.getAsJsonArray("required").add("description")
-        return ToolDefinition(NAME, "后台执行 Bash，立即返回任务 ID。结果自动送达，不要轮询或重复执行。", schema)
+        return ToolDefinition(NAME, "在后台启动长时间运行的 Shell 命令（如构建、测试），立即返回任务 ID。短命令用 bash。结果自动送达，不要轮询或重复执行。${shell.description()}", schema)
     }
 
     override fun callJsonBlocking(args: JsonElement): JsonElement {
         val (title, shellArgs) = parse(args)
         return CodingBackgroundTasks.start(sessionId, turnId, "bash", title) { _, _, cancel ->
-            BashTool(WorkspaceTools(cwd), cancel = cancel, maxOutputChars = outputLimit).executeBlocking(shellArgs)
+            BashTool(WorkspaceTools(cwd), cancel = cancel, maxOutputChars = outputLimit, shell = shell).executeBlocking(shellArgs)
         }
     }
 

@@ -45,13 +45,8 @@ class ShellEnvironmentTest {
         assertTrue(source.contains("val probe = shell.envProbe ?: return null"))
 
         val bash = bashToolSource()
-        assertTrue(bash.contains("envProbe = ZSH_PROBE"))
-        assertTrue(bash.contains("envProbe = BASH_PROBE"))
-        // PowerShell 执行时用 -NoProfile，但探测时必须加载 profile，否则拿不到用户工具。
-        assertTrue(bash.contains("envProbe = PWSH_PROBE"))
-        // sh 与 cmd 无可靠用户配置机制，不传 envProbe。
-        assertTrue(bash.contains("\"sh\", \"sh\", arrayOf(\"-lc\"), Charsets.UTF_8)"))
-        assertTrue(bash.contains("\"cmd\", \"cmd\", arrayOf(\"/C\"), winCharset)"))
+        assertTrue(bash.contains("\"sh\" -> \"语法是 POSIX sh"))
+        assertTrue(bash.contains("\"cmd\" -> SelectedShell(id, program, arrayOf(\"/C\"), winCharset)"))
     }
 
     @Test
@@ -72,30 +67,34 @@ class ShellEnvironmentTest {
     }
 
     @Test
-    fun `refresh discards cache and reresolves`() {
-        val source = shellEnvironmentSource()
-        val refresh = source.substringAfter("fun refresh()").substringBefore("fun cached()")
-        assertTrue(refresh.contains("cache.set(null)"))
-        assertTrue(refresh.contains("return current()"))
+    fun `shell without an environment probe does not populate the cache`() {
+        val shell = SelectedShell.select("Windows 11", null)
+        assertTrue(ShellEnvironment.refresh(shell).isEmpty())
+        assertFalse(ShellEnvironment.cached(shell))
     }
 
     @Test
-    fun `failed resolution is not cached`() {
-        // 解析失败返回空环境但不写缓存，下次调用会重试；
-        // 否则一次偶发失败会把空环境固化到整个 IDE 会话。
-        val source = shellEnvironmentSource()
-        val current = source.substringAfter("fun current()").substringBefore("fun refresh()")
-        assertTrue(current.contains("?: return emptyMap()"))
-        assertTrue(current.contains("compareAndSet(null, resolved)"))
+    fun `shell cache isolates executable and refreshes only the selected shell`() {
+        val shell = SelectedShell.current()
+        if (shell.label != "bash" && shell.label != "zsh") return
+        fun probe(label: String, value: String) = shell.copy(
+            label = label,
+            envProbe = ShellEnvProbe(arrayOf("-c"), "export JTOOLS_TEST=$value; env -0", "test"),
+        )
+        val first = probe("test-first", "one")
+        val second = probe("test-second", "two")
+        assertEquals("one", ShellEnvironment.current(first)["JTOOLS_TEST"])
+        assertEquals("two", ShellEnvironment.current(second)["JTOOLS_TEST"])
+        assertEquals("three", ShellEnvironment.refresh(probe("test-first", "three"))["JTOOLS_TEST"])
+        assertEquals("two", ShellEnvironment.current(second)["JTOOLS_TEST"])
     }
 
     @Test
     fun `tool description states capability and shell launch mode`() {
-        val source = bashToolSource()
-        val desc = source.substringAfter("description = \"在本机通过").substringBefore("\",")
+        val desc = BashTool(WorkspaceTools(".")).definition("").description
         // 工具描述只说明这是什么工具、用哪个 shell、有哪些能力。
         assertTrue(desc.contains("返回 stdout、stderr、退出码"))
-        assertTrue(desc.contains("自动加载用户 shell 环境"))
+        if (SelectedShell.current().envProbe != null) assertTrue(desc.contains("自动加载用户 shell 环境"))
         assertTrue(desc.contains("启动方式："))
         assertFalse(desc.contains("AI"))
         assertFalse(desc.contains("必须都是 UTF-8 内容"))
@@ -110,7 +109,7 @@ class ShellEnvironmentTest {
     @Test
     fun `parameter descriptions carry the usage contract`() {
         val source = bashToolSource()
-        val params = source.substringAfter("parameters = JsonParser").substringBefore("trimIndent")
+        val params = source.substringAfter("override fun definition(").substringBefore("override fun executeBlocking")
         assertTrue(params.contains("head/tail/sed"))
         assertTrue(params.contains("文件地址"))
         assertTrue(params.contains("command not found"))
@@ -135,9 +134,9 @@ class ShellEnvironmentTest {
         // 真实解析一次：验证拿到的 PATH 比 login-only 更完整。
         // 无 zsh/bash 的环境下跳过，不做无意义断言。
         val shell = SelectedShell.current()
-        if (shell.envProbe == null) return
+        if (shell.label != "bash" && shell.label != "zsh") return
 
-        val env = ShellEnvironment.refresh()
+        val env = ShellEnvironment.refresh(shell)
         if (env.isEmpty()) return
 
         assertTrue(env.containsKey("PATH"))
@@ -169,8 +168,8 @@ class ShellEnvironmentTest {
         // 执行命令仍用 -lc；用户级工具通过注入解析出的环境获得，
         // 而不是把执行参数改成 -ilc，否则每条命令都要重跑一遍 rc 初始化。
         val source = bashToolSource()
-        assertTrue(source.contains("ShellEnvironment.current()"))
-        assertTrue(source.contains("ShellEnvironment.refresh()"))
+        assertTrue(source.contains("ShellEnvironment.current(shell)"))
+        assertTrue(source.contains("ShellEnvironment.refresh(shell)"))
 
         val currentFn = source
             .substringAfter("fun current(): SelectedShell {")

@@ -22,7 +22,7 @@ class SelectedShellTest {
         val shell = SelectedShell.select("Windows 10", directory.toString())
 
         assertEquals("pwsh", shell.label)
-        assertEquals("pwsh", shell.program)
+        assertEquals(directory.resolve("pwsh.exe").toString(), shell.program)
         assertContentEquals(arrayOf("-NoProfile", "-NonInteractive", "-Command"), shell.args)
         assertNotNull(shell.envProbe)
     }
@@ -34,7 +34,7 @@ class SelectedShellTest {
         val shell = SelectedShell.select("Windows 11", root.toString())
 
         assertEquals("powershell", shell.label)
-        assertEquals("powershell", shell.program)
+        assertEquals(root.resolve("powershell.exe").toString(), shell.program)
         assertContentEquals(arrayOf("-NoProfile", "-NonInteractive", "-Command"), shell.args)
         assertNotNull(shell.envProbe)
     }
@@ -72,6 +72,33 @@ class SelectedShellTest {
     }
 
     @Test
+    fun `manual choice beats auto and unavailable shell is described as fallback`() {
+        Files.createFile(root.resolve("pwsh.exe"))
+        Files.createFile(root.resolve("powershell.exe"))
+        val manual = SelectedShell.select("Windows 11", root.toString(), "powershell")
+        assertEquals("powershell", manual.label)
+        assertNull(manual.fallbackFrom)
+        kotlin.test.assertContains(manual.description(), "不支持 &&")
+        val fallback = SelectedShell.select("Windows 11", root.toString(), "git-bash")
+        assertEquals("pwsh", fallback.label)
+        assertEquals("git-bash", fallback.fallbackFrom)
+        kotlin.test.assertContains(fallback.description(), "回退")
+        kotlin.test.assertContains(fallback.description(), "支持 &&")
+    }
+
+    @Test
+    fun `Git Bash uses non login invocation and is not confused with WSL bash exe`() {
+        Files.createFile(root.resolve("bash.exe"))
+        assertEquals("cmd", SelectedShell.select("Windows 11", root.toString(), "git-bash").label)
+        val git = Files.createDirectories(root.resolve("Git/bin"))
+        val executable = Files.createFile(git.resolve("bash.exe"))
+        val shell = SelectedShell.select("Windows 11", root.toString(), "git-bash", mapOf("ProgramFiles" to root.toString()))
+        assertEquals("git-bash", shell.label)
+        assertEquals(executable.toString(), shell.program)
+        assertContentEquals(arrayOf("--noprofile", "--norc", "-c"), shell.args)
+    }
+
+    @Test
     fun `Unix retains zsh bash sh priority without exe matching`() {
         assumeFalse(System.getProperty("os.name").lowercase().contains("win"))
         Files.createFile(root.resolve("zsh.exe"))
@@ -79,11 +106,11 @@ class SelectedShellTest {
         for (osName in listOf("Linux", "Mac OS X")) {
             assertEquals("sh", SelectedShell.select(osName, root.toString()).label)
         }
-        Files.createFile(root.resolve("bash"))
+        Files.createFile(root.resolve("bash")).toFile().setExecutable(true)
         for (osName in listOf("Linux", "Mac OS X")) {
             assertEquals("bash", SelectedShell.select(osName, root.toString()).label)
         }
-        Files.createFile(root.resolve("zsh"))
+        Files.createFile(root.resolve("zsh")).toFile().setExecutable(true)
         for (osName in listOf("Linux", "Mac OS X")) {
             val shell = SelectedShell.select(osName, root.toString())
             assertEquals("zsh", shell.label)

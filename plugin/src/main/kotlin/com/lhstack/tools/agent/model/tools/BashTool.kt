@@ -5,6 +5,9 @@ import com.lhstack.tools.llm.ToolExecutionResult
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
+import com.lhstack.tools.db.AgentDatabase
+import com.lhstack.tools.db.service.SettingService
 import com.lhstack.tools.agent.model.http.ModelCancel
 import com.lhstack.tools.llm.ToolDefinition
 import com.lhstack.tools.llm.ToolDyn
@@ -34,6 +37,8 @@ class BashTool(
     private val envVars: Map<String, String> = emptyMap(),
     private val cancel: ModelCancel? = null,
     private val maxOutputChars: Int = 8000,
+    private val shell: SelectedShell = SelectedShell.current(),
+    private val backgroundAvailable: Boolean = false,
 ) : ToolDyn {
 
     private val outputs = BashOutputSupport()
@@ -42,11 +47,12 @@ class BashTool(
     override val executionTimeoutSeconds: Long = 310L
 
     override fun definition(prompt: String): ToolDefinition {
-        val shell = SelectedShell.current()
-        val envHint = shell.envProbe?.let { "（${it.sourceLabel}）" } ?: "（当前 shell 无用户配置可加载）"
+        val envHint = shell.envProbe?.let { "会自动加载用户 shell 环境（${it.sourceLabel}），可使用用户安装的命令行工具。" }.orEmpty()
+        val backgroundHint = if (backgroundAvailable) "长时间运行的构建、测试等命令用 run_background；短命令或需要立刻查看结果时用 bash。" else ""
+        val commandHint = JsonPrimitive("必填。按上述 Shell 语法编写；工具名 bash 不表示当前使用 Bash。需要其他 Shell 时须在命令中显式启动，并处理外层 Shell 的引号和转义。输出超限会返回文件地址，可用适合当前 Shell 的命令分批读取（如 head/tail/sed），不要重复执行原命令。")
         return ToolDefinition(
             name = NAME,
-            description = "在本机通过 ${shell.label} 执行 Shell 命令（启动方式：${shell.program} ${shell.args.joinToString(" ")}），返回 stdout、stderr、退出码和成功标志。会自动加载用户 shell 环境${envHint}，可使用用户安装的命令行工具。支持指定工作目录、超时控制和进程树终止。输出超限时不终止命令，而是返回摘要和完整输出的 UTF-8 文件地址，可按需分批读取。",
+            description = "在本机执行 Shell 命令，返回 stdout、stderr、退出码和成功标志。$envHint${shell.description()}支持指定工作目录、超时控制和进程树终止。输出超限时不终止命令，而是返回摘要和完整输出的 UTF-8 文件地址，可按需分批读取。$backgroundHint",
             parameters = JsonParser.parseString(
                 """
                 {
@@ -54,7 +60,7 @@ class BashTool(
                     "properties": {
                         "command": {
                             "type": "string",
-                            "description": "必填。命令由 ${shell.program} ${shell.args.joinToString(" ")} 执行，请使用 ${shell.label} 的语法；工具名 bash 不表示当前使用 Bash。需要其他 Shell 时须在命令中显式启动，并处理外层 Shell 的引号和转义。输出超限会返回文件地址，可用适合当前 Shell 的命令分批读取（如 head/tail/sed），不要重复执行原命令。"
+                            "description": $commandHint
                         },
                         "cwd": {
                             "type": "string",
@@ -131,13 +137,12 @@ class BashTool(
         val refreshEnv = obj.get("refresh_env")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }
             ?.asBoolean ?: false
 
-        val shell = SelectedShell.current()
         val builder = ProcessBuilder(shell.program, *shell.args, command)
             .directory(cwd)
             .redirectErrorStream(false)
         // 先应用用户 shell 环境（含 rc 文件里的 PATH 与版本管理器设置），再叠加调用方传入的
         // envVars，保证显式配置优先级高于推导出的用户环境。
-        builder.environment().putAll(if (refreshEnv) ShellEnvironment.refresh() else ShellEnvironment.current())
+        builder.environment().putAll(if (refreshEnv) ShellEnvironment.refresh(shell) else ShellEnvironment.current(shell))
         builder.environment().putAll(envVars)
 
         val capture = outputs.begin(maxOutputChars)
@@ -238,7 +243,7 @@ data class ShellEnvProbe(
         31 * (31 * args.contentHashCode() + dumpCommand.hashCode()) + sourceLabel.hashCode()
 }
 
-/** 选中的 shell。照抄 awake 的 selected_shell：zsh > bash > sh（Windows: pwsh > powershell > cmd）。 */
+/** 工具说明和进程启动共享同一份生效 Shell。 */
 data class SelectedShell(
     val label: String,
     val program: String,
@@ -250,8 +255,34 @@ data class SelectedShell(
      * 执行命令仍用 [args]，探测只在首次或显式刷新时发生。
      */
     val envProbe: ShellEnvProbe? = null,
+    val fallbackFrom: String? = null,
 ) {
+    internal fun description(): String = buildString {
+        append("命令由 ${displayName(label)} 执行（启动方式：$program ${args.joinToString(" ")}）。")
+        fallbackFrom?.let { append("所选 Shell（${displayName(it)}）不可用，已按自动优先级回退。") }
+        append(when (label) {
+            "pwsh" -> "语法是 PowerShell 7：用 Get-ChildItem、Select-String、Test-Path 等 cmdlet；支持 &&，不要套用 Bash 的变量赋值和命令替换。"
+            "powershell" -> "语法是 Windows PowerShell 5.1：用 Get-ChildItem、Select-String、Test-Path 等 cmdlet；不支持 &&，按结果分支请用 if 和 \$?。"
+            "cmd" -> "语法是 cmd：用 dir、type、findstr，环境变量写 %NAME%；不要使用 PowerShell cmdlet 或 POSIX 命令替换。"
+            "sh" -> "语法是 POSIX sh：支持管道和 &&，不要使用 Bash 数组、[[ ]] 或进程替换。"
+            "zsh" -> "语法是 zsh：支持管道、&& 和 \$(...)；不要假定 Bash 专用语法可用。"
+            else -> "语法是 Bash：支持管道、&& 和 \$(...)，路径分隔符用 /。"
+        })
+    }
+
     companion object {
+        internal const val SETTING_KEY = "bash.shell"
+        internal const val AUTO = "auto"
+        private val windowsPriority = listOf("pwsh", "powershell", "cmd", "git-bash")
+        private val unixPriority = listOf("zsh", "bash", "sh")
+
+        private fun displayName(id: String): String = when (id) {
+            "pwsh" -> "PowerShell 7"
+            "powershell" -> "Windows PowerShell 5.1"
+            "git-bash" -> "Git Bash"
+            "bash" -> "Bash"
+            else -> id
+        }
         /** zsh：版本管理器几乎都写在 .zshrc，而 login 模式不读它，必须叠加 -i。 */
         private val ZSH_PROBE = ShellEnvProbe(
             args = arrayOf("-ilc"),
@@ -278,44 +309,74 @@ data class SelectedShell(
         )
 
         fun current(): SelectedShell {
-            return select(System.getProperty("os.name"), System.getenv("PATH"))
+            val configured = if (AgentDatabase.isReady()) SettingService.setting(SETTING_KEY) else null
+            return select(System.getProperty("os.name"), System.getenv("PATH"), configured, System.getenv())
         }
 
-        internal fun select(osName: String, path: String?): SelectedShell {
-            val isWindows = osName.lowercase().contains("win")
-            if (isWindows) {
-                val winCharset = systemNativeCharset()
-                if (commandInPath("pwsh", path, isWindows)) {
-                    return SelectedShell(
-                        "pwsh",
-                        "pwsh",
-                        arrayOf("-NoProfile", "-NonInteractive", "-Command"),
-                        winCharset,
-                        envProbe = PWSH_PROBE,
-                    )
+        internal fun validateSetting(id: String) {
+            require(id == AUTO || id in windowsPriority || id in unixPriority) { "未知的命令 Shell：$id" }
+        }
+
+        internal fun settingOptions(configured: String?): List<Map<String, String>> {
+            val osName = System.getProperty("os.name")
+            val env = System.getenv()
+            val path = System.getenv("PATH")
+            val effective = select(osName, path, AUTO, env)
+            val ids = (if (isWindows(osName)) windowsPriority else unixPriority) + listOfNotNull(configured?.takeUnless { it == AUTO })
+            return listOf(mapOf("value" to AUTO, "label" to "自动（当前：${displayName(effective.label)}）")) +
+                ids.distinct().map { id ->
+                    val selection = select(osName, path, id, env)
+                    val suffix = if (selection.fallbackFrom != null) "（不可用，回退到 ${displayName(selection.label)}）" else ""
+                    mapOf("value" to id, "label" to (displayName(id) + suffix))
                 }
-                if (commandInPath("powershell", path, isWindows)) {
-                    return SelectedShell(
-                        "powershell",
-                        "powershell",
-                        arrayOf("-NoProfile", "-NonInteractive", "-Command"),
-                        winCharset,
-                        envProbe = PWSH_PROBE,
-                    )
-                }
-                // cmd 没有用户级启动脚本机制（AutoRun 注册表项不可靠，也不应依赖）。
-                return SelectedShell("cmd", "cmd", arrayOf("/C"), winCharset)
+        }
+
+        internal fun select(
+            osName: String, path: String?, configured: String? = null, env: Map<String, String> = emptyMap(),
+        ): SelectedShell {
+            val windows = isWindows(osName)
+            val priority = if (windows) windowsPriority else unixPriority
+            val preferred = configured?.takeUnless { it == AUTO }
+            val available = priority.mapNotNull { id -> resolveProgram(id, path, windows, env)?.let { id to it } }
+            val (id, program) = available.firstOrNull { it.first == preferred }
+                ?: available.firstOrNull() ?: (if (windows) "cmd" else "sh").let { it to it }
+            val winCharset = if (windows) systemNativeCharset() else Charsets.UTF_8
+            val shell = when (id) {
+                "pwsh", "powershell" -> SelectedShell(id, program, arrayOf("-NoProfile", "-NonInteractive", "-Command"), winCharset, envProbe = PWSH_PROBE)
+                "cmd" -> SelectedShell(id, program, arrayOf("/C"), winCharset)
+                "git-bash" -> SelectedShell(id, program, arrayOf("--noprofile", "--norc", "-c"), Charsets.UTF_8)
+                "zsh" -> SelectedShell(id, program, arrayOf("-lc"), Charsets.UTF_8, envProbe = ZSH_PROBE)
+                "bash" -> SelectedShell(id, program, arrayOf("-lc"), Charsets.UTF_8, envProbe = BASH_PROBE)
+                else -> SelectedShell(id, program, arrayOf("-lc"), Charsets.UTF_8)
             }
-            if (commandInPath("zsh", path, isWindows)) {
-                return SelectedShell("zsh", "zsh", arrayOf("-lc"), Charsets.UTF_8, envProbe = ZSH_PROBE)
+            return shell.copy(fallbackFrom = preferred?.takeUnless { it == id })
+        }
+
+        private fun isWindows(osName: String): Boolean = osName.startsWith("Windows", ignoreCase = true)
+
+        private fun resolveProgram(id: String, path: String?, windows: Boolean, env: Map<String, String>): String? {
+            val dirs = path.orEmpty().split(if (windows) ';' else ':').map { it.trim().removeSurrounding("\"") }.filter { it.isNotEmpty() }
+            fun envValue(key: String): String? = env[key] ?: if (windows) env.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value else null
+            fun under(key: String, child: String): File? = envValue(key)?.takeIf { it.isNotBlank() }?.let { File(it, child) }
+            val known = when (id) {
+                "pwsh" -> listOfNotNull(under("ProgramFiles", "PowerShell/7/pwsh.exe"), under("ProgramW6432", "PowerShell/7/pwsh.exe"))
+                "powershell" -> listOfNotNull(under("SystemRoot", "System32/WindowsPowerShell/v1.0/powershell.exe"))
+                "cmd" -> listOfNotNull(envValue("ComSpec")?.let(::File), under("SystemRoot", "System32/cmd.exe"))
+                "git-bash" -> listOfNotNull(under("ProgramFiles", "Git/bin/bash.exe"), under("ProgramW6432", "Git/bin/bash.exe"), under("LOCALAPPDATA", "Programs/Git/bin/bash.exe"))
+                else -> emptyList()
             }
-            if (commandInPath("bash", path, isWindows)) {
-                return SelectedShell("bash", "bash", arrayOf("-lc"), Charsets.UTF_8, envProbe = BASH_PROBE)
+            val inPath = if (id == "git-bash") {
+                // 不把 Windows 自带的 WSL bash.exe 识别成 Git Bash。
+                dirs.map(::File).filter { dir ->
+                    val gitRoot = if (dir.parentFile?.name.equals("usr", ignoreCase = true)) dir.parentFile?.parentFile else dir.parentFile
+                    gitRoot != null && File(gitRoot, "cmd/git.exe").isFile
+                }.map { File(it, "bash.exe") }
+            } else {
+                val names = if (windows) listOf("$id.exe", id) else listOf(id)
+                dirs.flatMap { dir -> names.map { File(dir, it) } }
             }
-            // POSIX sh 不读 .zshrc/.bashrc：其交互式启动文件由 $ENV 指定且默认不存在，
-            // 加 -i 只会引入 "no job control" 噪音而拿不到任何额外环境；
-            // 且降到 sh 意味着系统连 zsh/bash 都没有，本身不会有用户级工具链。
-            return SelectedShell("sh", "sh", arrayOf("-lc"), Charsets.UTF_8)
+            val unixDefaults = if (!windows && env.isNotEmpty()) listOf("/bin", "/usr/bin").map { File(it, id) } else emptyList()
+            return (known + inPath + unixDefaults).firstOrNull { it.isAbsolute && it.isFile && (windows || it.canExecute()) }?.absolutePath
         }
 
         /**
@@ -326,16 +387,6 @@ data class SelectedShell(
         fun systemNativeCharset(): Charset {
             val name = System.getProperty("sun.jnu.encoding") ?: System.getProperty("native.encoding")
             return name?.let { runCatching { Charset.forName(it) }.getOrNull() } ?: Charset.defaultCharset()
-        }
-
-        /** Windows 需检查 .exe 文件名；Unix 保持无后缀文件名检测。 */
-        private fun commandInPath(name: String, path: String?, isWindows: Boolean): Boolean {
-            if (path == null) return false
-            val names = if (isWindows) listOf("$name.exe", name) else listOf(name)
-            val separator = if (isWindows) ';' else ':'
-            return path.split(separator).any { dir ->
-                dir.isNotBlank() && names.any { File(dir, it).isFile }
-            }
         }
     }
 }

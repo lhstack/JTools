@@ -3,7 +3,7 @@ package com.lhstack.tools.agent.model.tools
 import java.io.File
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 用户 shell 环境快缓。
@@ -32,30 +32,24 @@ object ShellEnvironment {
     /** 环境变量分隔符。用 NUL 而不是换行，因为变量值本身可能包含换行。 */
     private const val ENTRY_SEPARATOR = '\u0000'
 
-    private val cache = AtomicReference<Map<String, String>?>(null)
+    private val cache = ConcurrentHashMap<Pair<String, String>, Map<String, String>>()
+    private fun key(shell: SelectedShell) = shell.label to shell.program
 
-    /**
-     * 获取用户 shell 环境变量。首次调用解析并缓存，后续直接复用。
-     * 解析失败时返回空环境并不写入缓存，下次调用会重试。
-     */
-    fun current(): Map<String, String> {
-        cache.get()?.let { return it }
-        val resolved = resolve() ?: return emptyMap()
-        cache.compareAndSet(null, resolved)
-        return cache.get() ?: resolved
+    /** 获取当前 Shell 的环境；解析失败不缓存，下次调用可重试。 */
+    fun current(shell: SelectedShell = SelectedShell.current()): Map<String, String> {
+        val key = key(shell)
+        cache[key]?.let { return it }
+        val resolved = resolve(shell) ?: return emptyMap()
+        return cache.putIfAbsent(key, resolved) ?: resolved
     }
 
-    /**
-     * 丢弃缓存并立即重新解析，返回最新环境。
-     * 用户新装了工具或改了 rc 后，无需重启 IDE 即可生效。
-     */
-    fun refresh(): Map<String, String> {
-        cache.set(null)
-        return current()
+    /** 只刷新本次调用所用 Shell 的环境，不影响其他 Shell。 */
+    fun refresh(shell: SelectedShell = SelectedShell.current()): Map<String, String> {
+        cache.remove(key(shell))
+        return current(shell)
     }
 
-    /** 当前是否已有缓存。仅用于向模型说明本次是否发生了解析。 */
-    fun cached(): Boolean = cache.get() != null
+    fun cached(shell: SelectedShell = SelectedShell.current()): Boolean = cache.containsKey(key(shell))
 
     /**
      * 用交互式登录 shell 执行 `env` 并解析输出。
@@ -66,8 +60,7 @@ object ShellEnvironment {
      * - stdin 重定向到空：防止 rc 里的交互式读取阻塞进程
      * - stderr 丢弃：rc 在非 TTY 下常打印 banner 或警告，与环境解析无关
      */
-    private fun resolve(): Map<String, String>? {
-        val shell = SelectedShell.current()
+    private fun resolve(shell: SelectedShell): Map<String, String>? {
         val probe = shell.envProbe ?: return null
         return runCatching {
             val builder = ProcessBuilder(shell.program, *probe.args, probe.dumpCommand)

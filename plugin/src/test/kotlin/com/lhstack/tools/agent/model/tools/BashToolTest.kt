@@ -23,7 +23,7 @@ class BashToolTest {
             assertFalse(definition.description.contains("AI"))
             val commandDescription = schema["properties"].asJsonObject["command"].asJsonObject["description"].asString
             val shell = SelectedShell.current()
-            assertTrue(commandDescription.contains("${shell.program} ${shell.args.joinToString(" ")}"))
+            assertTrue(definition.description.contains(shell.description()))
             assertTrue(commandDescription.contains("工具名 bash 不表示当前使用 Bash"))
             assertFalse(commandDescription.contains("AI"))
             assertFalse(commandDescription.contains("必须都是 UTF-8 内容"))

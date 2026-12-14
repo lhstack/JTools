@@ -82,6 +82,9 @@ object CodingRuntimeSupport {
                         it.failReason,
                     )
                 }
+        val enabledTools = CodingEnvironmentService.enabledTools(environment.config)
+        val shell = SelectedShell.current()
+        val backgroundAvailable = turnId != null && CodingBackgroundBashTool.NAME in enabledTools && "bash" in enabledTools
         val preamble = buildPreamble(
             environment,
             sessionId,
@@ -91,8 +94,8 @@ object CodingRuntimeSupport {
             enabledSkillNames,
             availableSkills,
             project,
+            shell,
         ) + resources.prompt()
-        val enabledTools = CodingEnvironmentService.enabledTools(environment.config)
         val tools =
             RuntimeTools.create(
                 workspace = cwd,
@@ -104,6 +107,8 @@ object CodingRuntimeSupport {
                 codingSession = true,
                 skillSources = resources.skills,
                 resourceLookup = resources.refresh,
+                shell = shell,
+                backgroundAvailable = backgroundAvailable,
             ) +
                 pluginFunctionTools(environment.config, project, sessionId) +
                 com.lhstack.tools.agent.model.tools.ResourceToolPlanner.plan(
@@ -115,9 +120,9 @@ object CodingRuntimeSupport {
                 if (turnId != null)
                     listOfNotNull(
                         CodingAskUserTool.NAME.takeIf { it in enabledTools }?.let { CodingAskUserTool(sessionId, turnId) },
-                        CodingBackgroundBashTool.NAME.takeIf { it in enabledTools && "bash" in enabledTools }?.let {
-                            CodingBackgroundBashTool(sessionId, turnId, cwd, RuntimeTools.bashMaxOutputChars(codingSession = true))
-                        },
+                        if (backgroundAvailable) CodingBackgroundBashTool(
+                            sessionId, turnId, cwd, RuntimeTools.bashMaxOutputChars(codingSession = true), shell,
+                        ) else null,
                     ) + CodingSubagentTools.create(
                         environment = environment.config,
                         resources = resources,
@@ -248,6 +253,7 @@ object CodingRuntimeSupport {
         enabledSkills: Set<String>,
         availableSkills: List<ResourceConfigService.SkillDirectoryRecord>,
         project: Project?,
+        shell: SelectedShell,
     ): String = buildString {
         append("## 系统环境\n")
         append("- 编码环境 ID：${environment.id}\n")
@@ -259,7 +265,7 @@ object CodingRuntimeSupport {
         append(
             "- 操作系统：${System.getProperty("os.name")} ${System.getProperty("os.version")}（${System.getProperty("os.arch")}）\n"
         )
-        append("- bash 工具系统编码：${SelectedShell.current().outputCharset.name()}\n")
+        append("- bash 工具系统编码：${shell.outputCharset.name()}\n")
         append("- 项目环境编码：${projectFileEncodingName(project)}\n")
         append("\n## 项目文件操作工具\n")
         append(

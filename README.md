@@ -134,6 +134,9 @@ JTools/
 
 ### v1.1.6.2 (当前版本)
 
+- 🐚 **命令 Shell 可选** - 在「通用设置 → 命令工具 → 命令 Shell」手动选择，或保留默认的「自动」。macOS/Linux 按 `zsh → bash → sh` 选择；Windows 优先 `PowerShell 7 → Windows PowerShell 5.1 → cmd`，也可手动选 Git Bash。指定项不可用时会显示实际回退项；保存后从下一轮生效。
+- 💻 **前后台命令使用同一套 Shell 规则** - `bash` 和 `run_background` 共用实际 Shell、启动方式与语法提示。Unix 保留登录、非交互模式（`-lc`）；Windows Git Bash 用 `--noprofile --norc -c`。用户环境按 Shell 单独缓存，后台任务结果仍会自动送达。
+- 📂 **后台命令工作目录** - `run_background` 的 `cwd` 与 `bash` 一致：可显式指定工作区内外的目录，省略时使用当前工作区根目录。
 - 🛠️ **Agent 投递去重** - 老运行的结果首次恢复后记录持久化回执；新投递在入队时同步记录，重开面板不会重复入队。旧版本未记录回执的结果升级后可能补投一次。
 - 🔍 **Agent 运行查询** - 校验运行 UUID 并精确匹配请求快照中的 ID。
 
