@@ -1119,7 +1119,17 @@ function toolResult(event) {
 .pi-process-separator { flex: 0 0 auto; color: var(--jb-muted); }
 .pi-live-marker { flex: 0 0 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--chat-running); }
 .pi-process-header .pi-icon, :deep(.pi-icon) { flex: 0 0 auto; color: var(--jb-muted); }
-.pi-process-body { display: grid; gap: 6px; margin: 4px 0 5px; padding-inline-start: 12px; }
+.pi-process-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 6px;
+  max-height: 320px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  margin: 4px 0 5px;
+  padding-inline: 12px 6px;
+}
 :deep(.pi-disclosure) { min-width: 0; }
 :deep(.pi-disclosure-body) { position: relative; margin: 4px 0 6px 24px; padding: 4px 0 8px 12px; border-inline-start: 0; }
 :deep(.event-kind-tool_call > .pi-disclosure > .pi-disclosure-body) { margin-inline-start: 12px; padding-inline-start: 0; border-inline-start: 0; }
